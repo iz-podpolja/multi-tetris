@@ -1,0 +1,6 @@
+**/node_modules
+**/dist
+.vscode
+.turbo
+.history
+.DS_Store
