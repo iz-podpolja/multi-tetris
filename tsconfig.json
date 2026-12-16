@@ -1,9 +1,14 @@
 {
-    "compilerOptions": {
-        "strict": true,
-        "esModuleInterop": true,
-        "noEmit": true,
-        "skipLibCheck": true
-    },
-    "files": ["eslint.config.mjs"],
+  "compilerOptions": {
+    "strict": true,
+    "esModuleInterop": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "plugins": [
+      {
+        "name": "@effect/language-service"
+      }
+    ]
+  },
+  "files": ["eslint.config.mjs"]
 }
