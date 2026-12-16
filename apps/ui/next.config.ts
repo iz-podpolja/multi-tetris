@@ -1,11 +1,9 @@
-import type { NextConfig } from "next";
+import type { NextConfig } from 'next';
 
 const nextConfig: NextConfig = {
   transpilePackages: ['three'],
-  experimental: {
-    dynamicIO: true,
-  }
-  /* config options here */
+  cacheComponents: true,
+  partialPrefetching: true,
 };
 
 export default nextConfig;

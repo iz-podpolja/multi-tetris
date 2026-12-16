@@ -1,5 +1,7 @@
+'use client';
+
 import { Canvas } from '@react-three/fiber';
-import * as React from 'react';
+
 export default function GamePage() {
   return (
     <div id="canvas-container">

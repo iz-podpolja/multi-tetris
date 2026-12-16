@@ -22,14 +22,8 @@ export type PlayerState = {
 export type Rotation = 0 | 1 | 2 | 3;
 export type RotationDirection = -1 | 1;
 
-type FixedLengthArray<T, L extends number> = L extends L
-  ? number extends L
-    ? T[]
-    : _TupleOf<T, L, []>
-  : never;
-type _TupleOf<T, L extends number, R extends unknown[]> = R['length'] extends L
-  ? R
-  : _TupleOf<T, L, [T, ...R]>;
+type FixedLengthArray<T, L extends number> = L extends L ? (number extends L ? T[] : _TupleOf<T, L, []>) : never;
+type _TupleOf<T, L extends number, R extends unknown[]> = R['length'] extends L ? R : _TupleOf<T, L, [T, ...R]>;
 
 export type Quadruple<T> = FixedLengthArray<T, 4>;
 export type Quintuple<T> = FixedLengthArray<T, 5>;

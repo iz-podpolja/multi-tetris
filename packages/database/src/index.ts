@@ -1,2 +1,2 @@
-export { default as db } from './db'
-export * from './schema'
+export { default as db } from './db';
+export * from './schema';

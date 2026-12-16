@@ -13,7 +13,7 @@
   },
   "devDependencies": {},
   "dependencies": {
-    "effect": "^3.9.14"
+    "effect": "^4.2.1"
   },
   "type": "module"
 }

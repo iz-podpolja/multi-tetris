@@ -1,3 +1,3 @@
-export { default as games, GameState, type Game, type NewGame } from './games'
-export { default as users, type User, type NewUser } from './users'
-export { default as usersToGames, type UserToGames, type NewUserToGames } from './userToGames'
+export { default as games, type Game, GameState, type NewGame } from './games';
+export { default as users, type NewUser, type User } from './users';
+export { default as usersToGames, type NewUserToGames, type UserToGames } from './userToGames';

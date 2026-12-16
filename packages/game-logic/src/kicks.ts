@@ -1,12 +1,6 @@
-import {
-  Position,
-  Quadruple,
-  Rotation,
-  RotationDirection,
-  Tetronimoes,
-} from './types';
-
 import type { Quintuple } from './types';
+import { type Position, type Quadruple, type Rotation, type RotationDirection, Tetronimoes } from './types';
+
 type Kicks = Quintuple<Position>;
 
 const ZeroRotationNegativeKick: Kicks = [

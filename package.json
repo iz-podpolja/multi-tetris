@@ -3,23 +3,28 @@
   "version": "1.0.0",
   "description": "",
   "main": "index.js",
-  "packageManager": "pnpm@9.15.1",
+  "packageManager": "pnpm@12.29.0",
+  "engines": {
+    "node": ">=26.15.0",
+    "pnpm": ">=12.29.0"
+  },
   "scripts": {
     "test": "turbo test",
     "dev": "turbo dev",
-    "build": "turbo build"
+    "build": "turbo build",
+    "lint": "biome check .",
+    "format": "biome check --write ."
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "devDependencies": {
-    "@biomejs/biome": "2.3.10",
-    "@eslint/js": "^9.17.0",
-    "@types/node": "^22.12.0",
-    "@effect/language-service": "^0.64.1",
-    "prettier": "^3.4.2",
-    "turbo": "^2.3.3",
-    "typescript": "^5.8.2",
-    "vitest": "^4.0.16"
+    "@biomejs/biome": "2.6.11",
+    "@effect/language-service": "^0.87.5",
+    "@types/node": "catalog:",
+    "turbo": "^2.11.16",
+    "typescript": "catalog:",
+    "vite": "^8.4.4",
+    "vitest": "^5.1.2"
   }
 }

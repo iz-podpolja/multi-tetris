@@ -48,7 +48,7 @@ export function createGame(playerCount: number) {
 
 export function addPlayer(gameState: GameState, playerId: PlayerId, ai: boolean): GameState {
       const { players } = gameState;
-      const nextPiece = getRandomTetronimo();
+      const nextPiece = yield getRandomTetronimo();
       const newPlayers = [...players, { id: playerId, name: playerId, score: 0, ai, nextPiece }];
       return deepMerge(gameState, {
             players: newPlayers,
@@ -188,13 +188,13 @@ function getRotationDirection(current: Rotation, next: Rotation): RotationDirect
 }
 
 const tetronimoes = Object.values(Tetronimoes);
-function getRandomTetronimo() {
+function* getRandomTetronimo() {
       const randomIndex = Math.floor(Math.random() * tetronimoes.length);
       const randomTetronimo = tetronimoes[randomIndex];
       if (randomTetronimo === undefined) {
-            return Effect.die(new RangeError(`Tetronimo at index ${randomIndex} is undefined`));
+            yield Effect.die(new RangeError(`Tetronimo at index ${randomIndex} is undefined`));
       }
-      return Effect.succeed(randomTetronimo);
+      yield Effect.succeed(randomTetronimo);
 }
 
 const getPlayerStateAndIndex = (gameState: GameState, playerId: PlayerId) => {
@@ -253,7 +253,6 @@ function findBlocksToRemove(boardState: BoardState): Array<BoardBlock> {
   return blocksToRemove;
 })
 
-// eslint-disable-next-line @typescript-eslint/no-unused-vars
 function getPerBlockScore(_gameState: GameState): number {
       return 10;
 }

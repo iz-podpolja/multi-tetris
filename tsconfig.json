@@ -10,5 +10,5 @@
       }
     ]
   },
-  "files": ["eslint.config.mjs"]
+  "files": []
 }

@@ -1,5 +1,4 @@
-import type { PositionQuadruple, Rotation, RotationDirection } from './types';
-import type { Position, Tetronimoes } from './types';
+import type { Position, PositionQuadruple, Rotation, RotationDirection, Tetronimoes } from './types';
 
 export enum CellValues {
   Empty = 0,
@@ -47,10 +46,7 @@ type PlayerState = {
   ai: boolean;
 };
 
-function getRotationDirection(
-  current: Rotation,
-  next: Rotation,
-): RotationDirection {
+function getRotationDirection(current: Rotation, next: Rotation): RotationDirection {
   const diff = next - current;
   if (diff === -1 || diff === 3) return -1;
   return 1;
@@ -66,14 +62,8 @@ function getPieceCoordinates(piece: PieceState): PositionQuadruple {
   return cells;
 }
 
-export function isColliding(
-  board: BoardState,
-  piece: PieceState,
-  playerId: string,
-) {
+export function isColliding(board: BoardState, piece: PieceState, playerId: string) {
   const { x: originX, y: originY } = piece;
   const { cells } = board;
-  return (
-    !cells[`${x},${y}`]?.value || cells[`${x},${y}`]?.playerId === playerId
-  );
+  return !cells[`${x},${y}`]?.value || cells[`${x},${y}`]?.playerId === playerId;
 }
