@@ -6,7 +6,7 @@
     "useIgnoreFile": true
   },
   "files": {
-    "includes": ["**", "!packages/game-logic/src/utils.ts"]
+    "includes": ["**"]
   },
   "linter": {
     "enabled": true,

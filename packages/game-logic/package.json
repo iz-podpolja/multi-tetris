@@ -8,10 +8,12 @@
   "scripts": {
     "dev": "echo 'Add dev script here'",
     "build": "echo 'Add build script here'",
-    "test": "echo 'Add test script here'",
+    "test": "vitest run",
     "lint": "echo 'Add lint script here'"
   },
-  "devDependencies": {},
+  "devDependencies": {
+    "vitest": "^5.1.2"
+  },
   "dependencies": {
     "effect": "^4.2.1"
   },

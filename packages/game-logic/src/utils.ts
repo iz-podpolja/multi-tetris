@@ -1,419 +1,466 @@
-import { Effect, Schema } from "effect";
-import getKicks from "./kicks";
-import pieces from "./pieces";
+import { Effect, Random, Schema } from 'effect';
+import getKicks from './kicks';
+import pieces from './pieces';
 import {
-      type Blocks,
-      type BoardBlock,
-      type BoardState,
-      type GameState,
-      GameStates,
-      type Move,
-      type Piece,
-      type PieceState,
-      PlayerId,
-      type PlayerState,
-      type Position,
-      type PositionQuadruple,
-      type Quadruple,
-      type Rotation,
-      type RotationDirection,
-      type SerializedPosition,
-      Tetronimoes,
-} from "./types";
+  type Blocks,
+  type BoardBlock,
+  type BoardState,
+  type GameState,
+  GameStates,
+  type Move,
+  type Piece,
+  type PieceState,
+  PlayerId,
+  type PlayerState,
+  type Position,
+  type PositionQuadruple,
+  type Quadruple,
+  type Rotation,
+  type RotationDirection,
+  type SerializedPosition,
+  Tetronimoes,
+} from './types';
 
-export function assert(value: boolean, message: string): asserts value {
-      if (!value) {
-            throw new Error(message);
-      }
-}
+const phaseOperations = [
+  'addPlayer',
+  'removePlayer',
+  'startGame',
+  'applyMove',
+  'lockPiece',
+  'tick',
+  'finishGame',
+] as const;
+const moveRejectionReasons = ['blocked', 'kickFailed'] as const;
+const gameStateLiterals = [GameStates.Created, GameStates.Started, GameStates.Completed] as const;
 
-class PlayerStateNotFoundError extends Schema.TaggedError<PlayerStateNotFoundError>()("PlayerStateNotFoundError", {
-      playerId: Schema.fromBrand(PlayerId)(Schema.String),
+const PlayerIdField = Schema.fromBrand('PlayerId', PlayerId)(Schema.String);
+
+export class PlayerAlreadyInGameError extends Schema.TaggedError<PlayerAlreadyInGameError>()(
+  'PlayerAlreadyInGameError',
+  {
+    playerId: PlayerIdField,
+  },
+) {}
+
+export class PlayerStateNotFoundError extends Schema.TaggedError<PlayerStateNotFoundError>()(
+  'PlayerStateNotFoundError',
+  {
+    playerId: PlayerIdField,
+  },
+) {}
+
+export class GameNotReadyError extends Schema.TaggedError<GameNotReadyError>()('GameNotReadyError', {
+  expected: Schema.Number,
+  actual: Schema.Number,
 }) {}
 
-export function createGame(playerCount: number) {
-      return Effect.succeed<GameState>({
-            players: [],
-            playerCount,
-            state: GameStates.Created,
-            board: {
-                  width: 20 * playerCount,
-                  height: 20,
-                  blocks: {},
-                  pieces: {},
-            },
-            score: 0,
-      });
+export class PieceNotFoundError extends Schema.TaggedError<PieceNotFoundError>()('PieceNotFoundError', {
+  playerId: PlayerIdField,
+}) {}
+
+export class MoveRejectedError extends Schema.TaggedError<MoveRejectedError>()('MoveRejectedError', {
+  playerId: PlayerIdField,
+  reason: Schema.Literals(moveRejectionReasons),
+}) {}
+
+export class WrongPhaseError extends Schema.TaggedError<WrongPhaseError>()('WrongPhaseError', {
+  operation: Schema.Literals(phaseOperations),
+  actual: Schema.Literals(gameStateLiterals),
+}) {}
+
+export function assert(value: boolean, message: string): asserts value {
+  if (!value) {
+    throw new Error(message);
+  }
 }
 
-export function addPlayer(gameState: GameState, playerId: PlayerId, ai: boolean): GameState {
-      const { players } = gameState;
-      const nextPiece = yield getRandomTetronimo();
-      const newPlayers = [...players, { id: playerId, name: playerId, score: 0, ai, nextPiece }];
-      return deepMerge(gameState, {
-            players: newPlayers,
-      });
-}
+// biome-ignore lint/correctness/useYield: infallible constructor
+export const createGame = Effect.fnUntraced(function* (playerCount: number) {
+  return {
+    players: [],
+    playerCount,
+    state: GameStates.Created,
+    board: {
+      width: 20 * playerCount,
+      height: 20,
+      blocks: {},
+      pieces: {},
+    },
+    score: 0,
+  } satisfies GameState;
+});
 
-export function removePlayer(gameState: GameState, playerId: PlayerId): GameState {
-      const { players } = gameState;
-      const newPlayers = players.filter((player) => player.id !== playerId);
-      return deepMerge(gameState, {
-            players: newPlayers,
-      });
-}
+export const addPlayer = Effect.fnUntraced(function* (gameState: GameState, playerId: PlayerId, ai: boolean) {
+  if (gameState.state !== GameStates.Created) {
+    return yield* new WrongPhaseError({ operation: 'addPlayer', actual: gameState.state });
+  }
+  if (gameState.players.some((player) => player.id === playerId)) {
+    return yield* new PlayerAlreadyInGameError({ playerId });
+  }
+  const nextPiece = yield* getRandomTetronimo();
+  return {
+    ...gameState,
+    players: [...gameState.players, { id: playerId, name: playerId, score: 0, ai, nextPiece }],
+  } satisfies GameState;
+});
 
-export function startGame(gameState: GameState): GameState {
-      const { players, playerCount } = gameState;
-      if (players.length !== playerCount) {
-            return gameState;
-      }
-      return deepMerge(gameState, {
-            state: GameStates.Started,
-      });
-}
+export const removePlayer = Effect.fnUntraced(function* (gameState: GameState, playerId: PlayerId) {
+  if (gameState.state !== GameStates.Created) {
+    return yield* new WrongPhaseError({ operation: 'removePlayer', actual: gameState.state });
+  }
+  if (!gameState.players.some((player) => player.id === playerId)) {
+    return yield* new PlayerStateNotFoundError({ playerId });
+  }
+  return {
+    ...gameState,
+    players: gameState.players.filter((player) => player.id !== playerId),
+  } satisfies GameState;
+});
+
+export const startGame = Effect.fnUntraced(function* (gameState: GameState) {
+  if (gameState.state !== GameStates.Created) {
+    return yield* new WrongPhaseError({ operation: 'startGame', actual: gameState.state });
+  }
+  if (gameState.players.length !== gameState.playerCount) {
+    return yield* new GameNotReadyError({
+      expected: gameState.playerCount,
+      actual: gameState.players.length,
+    });
+  }
+  let next = gameState;
+  for (const player of gameState.players) {
+    next = yield* spawnPiece(next, player.id);
+  }
+  return { ...next, state: GameStates.Started } satisfies GameState;
+});
+
+export const finishGame = Effect.fnUntraced(function* (gameState: GameState) {
+  if (gameState.state !== GameStates.Started) {
+    return yield* new WrongPhaseError({ operation: 'finishGame', actual: gameState.state });
+  }
+  return { ...gameState, state: GameStates.Completed } satisfies GameState;
+});
 
 export function translateMatrix4(matrix: PositionQuadruple, delta: Position): PositionQuadruple {
-      return matrix.map(([x, y]) => [x + delta[0], y + delta[1]]) as PositionQuadruple;
+  return matrix.map(([x, y]) => [x + delta[0], y + delta[1]]) as PositionQuadruple;
 }
 
 export function getPieceRotation(piece: Piece, rotation: Rotation): PositionQuadruple {
-      return piece.rotations[rotation];
+  return piece.rotations[rotation];
 }
 
 export function getNewPieceState(
-      current: PieceState,
-      nextRotation: Rotation,
-      nextTranslationDelta: Position,
+  current: PieceState,
+  nextRotation: Rotation,
+  nextTranslationDelta: Position,
 ): PieceState {
-      const rotationIsDifferent = current.rotation !== nextRotation;
-      const translationIsDifferent = !!nextTranslationDelta[0] || !!nextTranslationDelta[1];
-      if (!rotationIsDifferent && !translationIsDifferent) {
-            return current;
-      }
-      let newTranslation = current.translation;
-      if (translationIsDifferent) {
-            newTranslation = current.translation.map(
-                  (coord, index) => coord + nextTranslationDelta[index as 0 | 1],
-            ) as Position;
-      }
-
-      return deepMerge(current, {
-            translation: newTranslation,
-            rotation: nextRotation,
-      });
+  const rotationIsDifferent = current.rotation !== nextRotation;
+  const translationIsDifferent = !!nextTranslationDelta[0] || !!nextTranslationDelta[1];
+  if (!rotationIsDifferent && !translationIsDifferent) {
+    return current;
+  }
+  const translation: Position = translationIsDifferent
+    ? [current.translation[0] + nextTranslationDelta[0], current.translation[1] + nextTranslationDelta[1]]
+    : current.translation;
+  return {
+    ...current,
+    translation,
+    rotation: nextRotation,
+  };
 }
 
 export function getPiecePositionMatrix(pieceState: PieceState): PositionQuadruple {
-      const { type, rotation, translation } = pieceState;
-      const piece = pieces[type];
-      const rotationMatrix = getPieceRotation(piece, rotation);
-      return translateMatrix4(rotationMatrix, translation);
+  const { type, rotation, translation } = pieceState;
+  const piece = pieces[type];
+  const rotationMatrix = getPieceRotation(piece, rotation);
+  return translateMatrix4(rotationMatrix, translation);
 }
 
 export function isPieceMatrixColliding(
-      matrix: PositionQuadruple,
-      blocks: Blocks,
-      otherPlayerBlocks: Blocks,
-      boardWidth: number,
-      boardHeight: number,
+  matrix: PositionQuadruple,
+  blocks: Blocks,
+  otherPlayerBlocks: Blocks,
+  boardWidth: number,
+  boardHeight: number,
 ) {
-      let collidesWithOtherPlayerPieces = false;
-      let collidesWithBoardEdges = false;
-      let collidesWithBlocks = false;
-      for (const position of matrix) {
-            const [x, y] = position;
-            collidesWithOtherPlayerPieces ||= !!otherPlayerBlocks[serializePosition([x, y])];
-            collidesWithBlocks ||= !!blocks[serializePosition([x, y])];
-            collidesWithBoardEdges ||= x < 0 || x >= boardWidth || y >= boardHeight;
-      }
-      return {
-            collides: collidesWithOtherPlayerPieces || collidesWithBoardEdges || collidesWithBlocks,
-            collidesWithOtherPlayerPieces,
-            collidesWithBoardEdges,
-            collidesWithBlocks,
-      };
+  let collidesWithOtherPlayerPieces = false;
+  let collidesWithBoardEdges = false;
+  let collidesWithBlocks = false;
+  for (const position of matrix) {
+    const [x, y] = position;
+    collidesWithOtherPlayerPieces ||= !!otherPlayerBlocks[serializePosition([x, y])];
+    collidesWithBlocks ||= !!blocks[serializePosition([x, y])];
+    collidesWithBoardEdges ||= x < 0 || x >= boardWidth || y >= boardHeight;
+  }
+  return {
+    collides: collidesWithOtherPlayerPieces || collidesWithBoardEdges || collidesWithBlocks,
+    collidesWithOtherPlayerPieces,
+    collidesWithBoardEdges,
+    collidesWithBlocks,
+  };
 }
+
 export function matrixToBlocks(matrix: PositionQuadruple, type: Tetronimoes, owner: PlayerId): Quadruple<BoardBlock> {
-      return matrix.map((position) => ({
-            position,
-            from: type,
-            owner,
-      })) as Quadruple<BoardBlock>;
+  return matrix.map((position) => ({
+    position,
+    from: type,
+    owner,
+  })) as Quadruple<BoardBlock>;
 }
+
 export function getBoardBlocksFromPieceState(pieceState: PieceState, owner: PlayerId): Quadruple<BoardBlock> {
-      const { type } = pieceState;
-      const translatedMatrix = getPiecePositionMatrix(pieceState);
-      return matrixToBlocks(translatedMatrix, type, owner);
+  const { type } = pieceState;
+  const translatedMatrix = getPiecePositionMatrix(pieceState);
+  return matrixToBlocks(translatedMatrix, type, owner);
 }
 
 export function serializePosition(position: Position): SerializedPosition {
-      return `${position[0]},${position[1]}`;
+  return `${position[0]},${position[1]}`;
 }
 
 export function deserializePosition(serializedPosition: SerializedPosition): Position {
-      const [x, y] = serializedPosition.split(",").map(Number);
-      assert(x !== undefined && y !== undefined && !Number.isNaN(x) && !Number.isNaN(y), "Invalid serialized position");
-      return [x, y] as Position;
+  const [x, y] = serializedPosition.split(',').map(Number);
+  assert(x !== undefined && y !== undefined && !Number.isNaN(x) && !Number.isNaN(y), 'Invalid serialized position');
+  return [x, y] as Position;
 }
 
 export function entriesOf<K extends string | number | symbol, T>(obj: Record<K, T>): Array<[K, T]> {
-      return Object.entries(obj) as Array<[K, T]>;
+  return Object.entries(obj) as Array<[K, T]>;
 }
 
 export function piecesToBlocks(
-      boardState: BoardState,
-      playerIdToSkip: PlayerId | undefined,
+  boardState: BoardState,
+  playerIdToSkip: PlayerId | undefined,
 ): Record<SerializedPosition, BoardBlock | undefined> {
-      const { pieces } = boardState;
-      const blocks: Blocks = {};
-      for (const [playerId, pieceState] of entriesOf(pieces)) {
-            if (playerId === playerIdToSkip) {
-                  continue;
-            }
-            const blocksFromPiece = getBoardBlocksFromPieceState(pieceState, playerId);
-            for (const block of blocksFromPiece) {
-                  blocks[serializePosition(block.position)] = deepMerge(block, {
-                        owner: playerId,
-                  });
-            }
-      }
-      return blocks;
+  const { pieces: boardPieces } = boardState;
+  const blocks: Blocks = {};
+  for (const [playerId, pieceState] of entriesOf(boardPieces)) {
+    if (playerId === playerIdToSkip || pieceState === undefined) {
+      continue;
+    }
+    const blocksFromPiece = getBoardBlocksFromPieceState(pieceState, playerId);
+    for (const block of blocksFromPiece) {
+      blocks[serializePosition(block.position)] = { ...block, owner: playerId };
+    }
+  }
+  return blocks;
 }
+
 function getRotationDirection(current: Rotation, next: Rotation): RotationDirection | 0 {
-      const diff = next - current;
-      if (!diff) return 0;
-      if (diff === -1 || diff === 3) return -1;
-      return 1;
+  const diff = next - current;
+  if (!diff) return 0;
+  if (diff === -1 || diff === 3) return -1;
+  return 1;
 }
 
 const tetronimoes = Object.values(Tetronimoes);
-function* getRandomTetronimo() {
-      const randomIndex = Math.floor(Math.random() * tetronimoes.length);
-      const randomTetronimo = tetronimoes[randomIndex];
-      if (randomTetronimo === undefined) {
-            yield Effect.die(new RangeError(`Tetronimo at index ${randomIndex} is undefined`));
-      }
-      yield Effect.succeed(randomTetronimo);
-}
 
-const getPlayerStateAndIndex = (gameState: GameState, playerId: PlayerId) => {
-      const { players } = gameState;
-      const playerIndex = players.findIndex((player) => player.id === playerId);
-      const playerState = players[playerIndex];
-      if (playerState === undefined) {
-            return Effect.fail(new PlayerStateNotFoundError({ playerId }));
-      }
-      return Effect.succeed({ playerState, playerIndex });
-};
+const getRandomTetronimo = Effect.fnUntraced(function* () {
+  const randomIndex = yield* Random.nextIntBetween(0, tetronimoes.length, { halfOpen: true });
+  const randomTetronimo = tetronimoes[randomIndex];
+  if (randomTetronimo === undefined) {
+    return yield* Effect.die(new RangeError(`Tetronimo at index ${randomIndex} is undefined`));
+  }
+  return randomTetronimo;
+});
 
-const spawnPiece = Effect.gen(function* (gameState: GameState, playerId: PlayerId) {
+const getPlayerStateAndIndex = Effect.fnUntraced(function* (gameState: GameState, playerId: PlayerId) {
+  const { players } = gameState;
+  const playerIndex = players.findIndex((player) => player.id === playerId);
+  const playerState = players[playerIndex];
+  if (playerState === undefined) {
+    return yield* new PlayerStateNotFoundError({ playerId });
+  }
+  return { playerState, playerIndex };
+});
+
+const spawnPiece = Effect.fnUntraced(function* (gameState: GameState, playerId: PlayerId) {
   const { board, players } = gameState;
   const { width } = board;
   const { playerState, playerIndex } = yield* getPlayerStateAndIndex(gameState, playerId);
   const xSpawnPos = (width / gameState.playerCount) * (playerIndex + 1);
   const [originX, originY] = pieces[playerState.nextPiece].origin;
-  const translation = [Math.round(xSpawnPos - originX), Math.round(originY)];
-  const nextPieceState = {
+  const translation: Position = [Math.round(xSpawnPos - originX), Math.round(originY)];
+  const nextPieceState: PieceState = {
     type: playerState.nextPiece,
     rotation: 0,
     translation,
   };
   const nextPiece = yield* getRandomTetronimo();
-  const nextPlayerState: PlayerState = deepMerge(playerState, {
-    nextPiece,
-  });
-  return Effect.succeed(deepMerge(gameState, {
-    players: players.map((player) =>
-      player.id === playerId ? nextPlayerState : player,
-    ),
+  const nextPlayerState: PlayerState = { ...playerState, nextPiece };
+  return {
+    ...gameState,
+    players: players.map((player) => (player.id === playerId ? nextPlayerState : player)),
     board: {
+      ...board,
       pieces: {
+        ...board.pieces,
         [playerId]: nextPieceState,
-      } as Record<PlayerId, PieceState>,
+      },
     },
-  }));
-}
+  } satisfies GameState;
+});
 
-function findBlocksToRemove(boardState: BoardState): Array<BoardBlock> {
-  const { width, blocks } = boardState;
+function clearLines(blocks: Blocks, width: number): { blocks: Blocks; removed: Array<BoardBlock> } {
   const blockRows: Array<Array<BoardBlock>> = [];
-  const blocksToRemove: Array<BoardBlock> = [];
   for (const block of Object.values(blocks)) {
     if (!block) continue;
     const [x, y] = block.position;
-    if (x < 0 || x >= width) continue;
-    if (!blockRows[y]) blockRows[y] = [];
-    blockRows[y].push(block);
+    if (x < 0 || x >= width || y < 0) continue;
+    const row = blockRows[y] ?? [];
+    row.push(block);
+    blockRows[y] = row;
   }
-  for (const blockRow of blockRows) {
-    if (blockRow.length !== width) continue;
-    blocksToRemove.push(...blockRow);
+  const removed: Array<BoardBlock> = [];
+  for (const row of blockRows) {
+    if (row === undefined || row.length !== width) continue;
+    removed.push(...row);
   }
-  return blocksToRemove;
-})
+  const removedKeys = new Set(removed.map((block) => serializePosition(block.position)));
+  const clearedRows = [...new Set(removed.map((block) => block.position[1]))].sort((a, b) => b - a);
+  const next: Blocks = {};
+  for (const block of Object.values(blocks)) {
+    if (!block) continue;
+    const key = serializePosition(block.position);
+    if (removedKeys.has(key)) continue;
+    const [x, y] = block.position;
+    const shift = clearedRows.filter((row) => row > y).length;
+    if (shift === 0) {
+      next[key] = block;
+      continue;
+    }
+    const position: Position = [x, y + shift];
+    next[serializePosition(position)] = { ...block, position };
+  }
+  return { blocks: next, removed };
+}
 
-function getPerBlockScore(_gameState: GameState): number {
-      return 10;
+function withPiece(gameState: GameState, playerId: PlayerId, pieceState: PieceState): GameState {
+  return {
+    ...gameState,
+    board: {
+      ...gameState.board,
+      pieces: {
+        ...gameState.board.pieces,
+        [playerId]: pieceState,
+      },
+    },
+  };
 }
 
 export function isGameOver(boardState: BoardState): boolean {
-      return !!Object.values(boardState.blocks).find((block) => (block?.position[1] ?? 0) < 0);
+  return !!Object.values(boardState.blocks).find((block) => (block?.position[1] ?? 0) < 0);
 }
 
-export function finishGame(gameState: GameState): GameState {
-      return deepMerge(gameState, {
-            state: GameStates.Completed,
-      });
-}
+export const lockPiece = Effect.fnUntraced(function* (
+  gameState: GameState,
+  playerId: PlayerId,
+  matrix: PositionQuadruple,
+) {
+  if (gameState.state !== GameStates.Started) {
+    return yield* new WrongPhaseError({ operation: 'lockPiece', actual: gameState.state });
+  }
+  const pieceState = gameState.board.pieces[playerId];
+  if (!pieceState) {
+    return yield* new PieceNotFoundError({ playerId });
+  }
+  const spawned = yield* spawnPiece(gameState, playerId);
+  const placed: Blocks = { ...spawned.board.blocks };
+  for (const block of matrixToBlocks(matrix, pieceState.type, playerId)) {
+    placed[serializePosition(block.position)] = block;
+  }
+  const { blocks, removed } = clearLines(placed, spawned.board.width);
+  const earned = new Map<PlayerId, number>();
+  for (const block of removed) {
+    earned.set(block.owner, (earned.get(block.owner) ?? 0) + 10);
+  }
+  const next: GameState = {
+    ...spawned,
+    score: spawned.score + removed.length * 10,
+    players: spawned.players.map((player) => {
+      const gain = earned.get(player.id) ?? 0;
+      return gain === 0 ? player : { ...player, score: player.score + gain };
+    }),
+    board: {
+      ...spawned.board,
+      blocks,
+    },
+  };
+  if (isGameOver(next.board)) {
+    return yield* finishGame(next);
+  }
+  return next;
+});
 
-export function lockPiece(gameState: GameState, playerId: PlayerId, matrix: PositionQuadruple) {
-      const { board } = gameState;
-      const { pieces } = board;
-      const { [playerId]: pieceState } = pieces;
-      if (!pieceState) return gameState;
-      const newBlocks = matrixToBlocks(matrix, pieceState.type, playerId);
+export const applyMove = Effect.fnUntraced(function* (gameState: GameState, playerId: PlayerId, move: Move) {
+  if (gameState.state !== GameStates.Started) {
+    return yield* new WrongPhaseError({ operation: 'applyMove', actual: gameState.state });
+  }
+  const { posDelta, rotation } = move;
+  const { board } = gameState;
+  const pieceState = board.pieces[playerId];
+  if (!pieceState) {
+    return yield* new PieceNotFoundError({ playerId });
+  }
+  const newPieceState = getNewPieceState(pieceState, rotation, posDelta);
+  const newPieceMatrix = getPiecePositionMatrix(newPieceState);
+  const otherPieces = piecesToBlocks(board, playerId);
+  const collision = isPieceMatrixColliding(newPieceMatrix, board.blocks, otherPieces, board.width, board.height);
+  if (!collision.collides) {
+    return withPiece(gameState, playerId, newPieceState);
+  }
+  const direction = getRotationDirection(pieceState.rotation, rotation);
+  if (direction !== 0) {
+    const kicks = getKicks(newPieceState.type, rotation, direction);
+    for (const kick of kicks ?? []) {
+      const matrixWithKick = translateMatrix4(newPieceMatrix, kick);
+      const kicked = isPieceMatrixColliding(matrixWithKick, board.blocks, otherPieces, board.width, board.height);
+      if (!kicked.collides) {
+        const translation: Position = [newPieceState.translation[0] + kick[0], newPieceState.translation[1] + kick[1]];
+        return withPiece(gameState, playerId, { ...newPieceState, translation });
+      }
+    }
+    return yield* new MoveRejectedError({ playerId, reason: 'kickFailed' });
+  }
+  if (posDelta[1] > 0) {
+    return yield* lockPiece(gameState, playerId, getPiecePositionMatrix(pieceState));
+  }
+  return yield* new MoveRejectedError({ playerId, reason: 'blocked' });
+});
 
-      const newGameState = spawnPiece(gameState, playerId);
-      newGameState.board.blocks = {
-            ...newGameState.board.blocks,
-            ...newBlocks,
-      };
-      const blocksToRemove = findBlocksToRemove(newGameState.board);
-      const playerScoresChange: Record<PlayerId, number> = {};
-      let totalScoreChange = 0;
-      const rowsRemoved = new Set<number>();
-      const sortedRows = [...rowsRemoved.values()].sort((a, b) => b - a);
-      for (const block of blocksToRemove) {
-            rowsRemoved.add(block.position[1]);
-            newGameState.board.blocks[serializePosition(block.position)] = undefined;
-            const perBlockScore = getPerBlockScore(newGameState);
-            totalScoreChange += perBlockScore;
-            playerScoresChange[block.owner] = (playerScoresChange[block.owner] || 0) + perBlockScore;
-      }
-      for (const block of Object.values(newGameState.board.blocks)) {
-            if (!block) continue;
-            const [x, y] = block.position;
-            const shift = sortedRows.findIndex((row) => row > y);
-            if (shift !== -1) {
-                  newGameState.board.blocks[serializePosition([x, y + shift])] = block;
-                  newGameState.board.blocks[serializePosition(block.position)] = undefined;
-            }
-      }
+export const tick = Effect.fnUntraced(function* (gameState: GameState) {
+  if (gameState.state !== GameStates.Started) {
+    return yield* new WrongPhaseError({ operation: 'tick', actual: gameState.state });
+  }
+  const move: Move = {
+    posDelta: [0, 1],
+    rotation: 0,
+  };
+  let next = gameState;
+  for (const player of gameState.players) {
+    next = yield* applyMove(next, player.id, move);
+    if (next.state === GameStates.Completed) {
+      return next;
+    }
+  }
+  return next;
+});
 
-      newGameState.players = newGameState.players.map((player) =>
-            playerScoresChange[player.id]
-                  ? {
-                          ...player,
-                          score: player.score + (playerScoresChange[player.id] ?? 0),
-                    }
-                  : player,
-      );
-      newGameState.score += totalScoreChange;
-      if (isGameOver(newGameState.board)) {
-            return finishGame(newGameState);
-      }
-      return newGameState;
-}
-
-export function tick(gameState: GameState): GameState {
-      const { players } = gameState;
-      const move: Move = {
-            posDelta: [0, 1],
-            rotation: 0,
-      };
-      for (const player of players) {
-            gameState = applyMove(gameState, player.id, move);
-      }
-      return gameState;
-}
-
-export function applyMove(gameState: GameState, playerId: PlayerId, move: Move): GameState {
-      const { posDelta, rotation } = move;
-      const { board } = gameState;
-      const pieceState = board.pieces[playerId];
-      if (!pieceState) return gameState;
-      const newPieceState = getNewPieceState(pieceState, rotation, posDelta);
-      const newPieceMatrix = getPiecePositionMatrix(newPieceState);
-      const piecesBlocks = piecesToBlocks(board, playerId);
-      const { collides, collidesWithBlocks } = isPieceMatrixColliding(
-            newPieceMatrix,
-            board.blocks,
-            piecesBlocks,
-            board.width,
-            board.height,
-      );
-      if (!collides) {
-            return deepMerge(gameState, {
-                  board: {
-                        pieces: {
-                              [playerId]: newPieceState,
-                        },
-                  },
-            });
-      }
-      const direction = getRotationDirection(pieceState.rotation, rotation);
-      if (!direction) {
-            if (collidesWithBlocks) {
-                  return lockPiece(gameState, playerId, newPieceMatrix);
-            }
-            return gameState;
-      }
-      const kicks = getKicks(newPieceState.type, rotation, direction);
-      for (const kick of kicks ?? []) {
-            const matrixWithKick = translateMatrix4(newPieceMatrix, kick);
-            const { collides } = isPieceMatrixColliding(
-                  matrixWithKick,
-                  piecesBlocks,
-                  board.blocks,
-                  board.width,
-                  board.height,
-            );
-            if (!collides) {
-                  newPieceState.translation = newPieceState.translation.map(
-                        (coord, index) => coord + kick[index as 0 | 1],
-                  ) as Position;
-                  return deepMerge(gameState, {
-                        board: {
-                              pieces: {
-                                    [playerId]: newPieceState,
-                              },
-                        },
-                  });
-            }
-      }
-      if (collidesWithBlocks) return lockPiece(gameState, playerId, newPieceMatrix);
-      return gameState;
-}
+declare const console: {
+  log(message?: unknown, ...optionalParams: Array<unknown>): void;
+};
 
 export function printBoardState(boardState: BoardState): void {
-      const { width, height, blocks } = boardState;
-      const allBlocks = { ...blocks, ...piecesToBlocks(boardState, undefined) };
-      let result = "";
-      for (let y = 0; y < height; y++) {
-            let row = "";
-            for (let x = 0; x < width; x++) {
-                  row += allBlocks[serializePosition([x, y])] ? "X" : "0";
-            }
-            row += "\n";
-            result += row;
-      }
-      console.log(result);
-}
-
-type DeepPartial<T> = {
-      [K in keyof T]?: T[K] extends object ? DeepPartial<T[K]> : T[K];
-};
-function deepMerge<T>(a: T, ...others: DeepPartial<T>[]): T {
-      const result = { ...a };
-      for (const other of others) {
-            for (const [key, value] of Object.entries(other)) {
-                  if (typeof value === "object" && value !== null) {
-                        result[key as keyof T] = deepMerge(result[key as keyof T] as T[keyof T], value);
-                  } else {
-                        result[key as keyof T] = value as T[keyof T];
-                  }
-            }
-      }
-      return result;
+  const { width, height, blocks } = boardState;
+  const allBlocks = { ...blocks, ...piecesToBlocks(boardState, undefined) };
+  let result = '';
+  for (let y = 0; y < height; y++) {
+    let row = '';
+    for (let x = 0; x < width; x++) {
+      row += allBlocks[serializePosition([x, y])] ? 'X' : '0';
+    }
+    row += '\n';
+    result += row;
+  }
+  console.log(result);
 }

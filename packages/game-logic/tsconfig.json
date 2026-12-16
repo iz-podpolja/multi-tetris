@@ -10,7 +10,6 @@
     "skipLibCheck": true,
     "noPropertyAccessFromIndexSignature": true,
     "noUncheckedIndexedAccess": true,
-    "downlevelIteration": true,
     "plugins": [
       {
         "name": "@effect/language-service"
