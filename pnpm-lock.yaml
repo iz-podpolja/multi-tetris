@@ -224,6 +224,9 @@ importers:
       '@hono/node-server':
         specifier: ^2.1.13
         version: 2.1.13(hono@5.0.3)
+      game-logic:
+        specifier: workspace:*
+        version: link:../../packages/game-logic
       hono:
         specifier: ^5.0.3
         version: 5.0.3
@@ -240,6 +243,9 @@ importers:
       '@react-three/fiber':
         specifier: ^9.8.2
         version: 9.8.2(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(three@0.187.0)
+      game-logic:
+        specifier: workspace:*
+        version: link:../../packages/game-logic
       next:
         specifier: ^16.5.2
         version: 16.5.2(@types/node@26.6.12)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
@@ -271,9 +277,6 @@ importers:
       database:
         specifier: workspace:*
         version: link:../../packages/database
-      game-logic:
-        specifier: workspace:*
-        version: link:../../packages/game-logic
       postcss:
         specifier: ^8.5.35
         version: 8.5.35
