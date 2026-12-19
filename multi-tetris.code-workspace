@@ -1,0 +1,61 @@
+{
+  "folders": [
+    {
+      "name": "multi-tetris",
+      "path": "."
+    },
+    {
+      "name": "apps/server",
+      "path": "apps/server"
+    },
+    {
+      "name": "apps/ui",
+      "path": "apps/ui"
+    },
+    {
+      "name": "packages/database",
+      "path": "packages/database"
+    },
+    {
+      "name": "packages/game-logic",
+      "path": "packages/game-logic"
+    },
+    {
+      "name": "packages/networking",
+      "path": "packages/networking"
+    }
+  ],
+  "settings": {
+    "editor.defaultFormatter": "biomejs.biome",
+    "[css]": {
+      "editor.defaultFormatter": "biomejs.biome"
+    },
+    "[javascript]": {
+      "editor.defaultFormatter": "biomejs.biome"
+    },
+    "[javascriptreact]": {
+      "editor.defaultFormatter": "biomejs.biome"
+    },
+    "[json]": {
+      "editor.defaultFormatter": "biomejs.biome"
+    },
+    "[jsonc]": {
+      "editor.defaultFormatter": "biomejs.biome"
+    },
+    "[typescript]": {
+      "editor.defaultFormatter": "biomejs.biome"
+    },
+    "[typescriptreact]": {
+      "editor.defaultFormatter": "biomejs.biome"
+    },
+    "typescript.tsdk": "node_modules/typescript/lib",
+    "files.exclude": {
+      "**/.history": true,
+      "**/.turbo": true,
+      "**/dist": true,
+      "**/node_modules": true,
+      "apps": true,
+      "packages": true
+    }
+  }
+}

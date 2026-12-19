@@ -11,3 +11,7 @@ Five default roles: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-
 ### Domain docs
 
 Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
+
+## Editor workspace
+
+Open this repo with `multi-tetris.code-workspace`. After adding a package under `apps/` or `packages/`, run `pnpm sync:editor-workspace`. `pnpm lint` fails if that file is stale.

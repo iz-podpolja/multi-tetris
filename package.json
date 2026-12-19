@@ -12,8 +12,10 @@
     "test": "turbo test",
     "dev": "turbo dev",
     "build": "turbo build",
-    "lint": "biome check .",
-    "format": "biome check --write ."
+    "lint": "biome check . && pnpm check:editor-workspace",
+    "format": "biome check --write .",
+    "sync:editor-workspace": "node scripts/sync-editor-workspace.mjs",
+    "check:editor-workspace": "node scripts/sync-editor-workspace.mjs --check"
   },
   "keywords": [],
   "author": "",
