@@ -1,0 +1,9 @@
+{
+  "name": "multiplayer-host",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "multiplayer": "node ./src/server.mjs",
+    "multiplayer:e2e": "node ./src/server.mjs"
+  }
+}

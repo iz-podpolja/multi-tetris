@@ -1,4 +1,4 @@
-import { createServer, type Server } from 'node:https';
+import type { Server } from 'node:http';
 import geckos from '@geckos.io/server';
 import { serve } from '@hono/node-server';
 import { Hono } from 'hono';
@@ -14,7 +14,6 @@ const port = 3001;
 console.log(`Server is running on http://localhost:${port}`);
 
 const server = serve({
-  createServer,
   fetch: app.fetch,
   port,
 }) as Server;

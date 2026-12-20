@@ -5,14 +5,46 @@
       "dependsOn": ["^build"],
       "outputs": ["dist/**"]
     },
+    "build:e2e": {
+      "dependsOn": ["^build"],
+      "outputs": [".next-e2e/**", "!.next-e2e/cache/**"]
+    },
     "dev": {
       "cache": false
+    },
+    "dev:player-1": {
+      "cache": false,
+      "dependsOn": ["^build"],
+      "persistent": true
+    },
+    "dev:player-2": {
+      "cache": false,
+      "dependsOn": ["^build"],
+      "persistent": true
     },
     "test": {
       "dependsOn": ["^build"]
     },
     "start": {
       "dependsOn": ["build"],
+      "cache": false,
+      "persistent": true
+    },
+    "start:player-1": {
+      "cache": false,
+      "dependsOn": ["build:e2e"],
+      "persistent": true
+    },
+    "start:player-2": {
+      "cache": false,
+      "dependsOn": ["build:e2e"],
+      "persistent": true
+    },
+    "multiplayer": {
+      "cache": false,
+      "persistent": true
+    },
+    "multiplayer:e2e": {
       "cache": false,
       "persistent": true
     },

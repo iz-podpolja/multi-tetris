@@ -5,7 +5,26 @@
     "build": {
       "outputs": [".next/**", "!.next/cache/**"]
     },
+    "build:e2e": {
+      "outputs": [".next-e2e/**", "!.next-e2e/cache/**"]
+    },
     "dev": {
+      "cache": false,
+      "persistent": true
+    },
+    "dev:player-1": {
+      "cache": false,
+      "persistent": true
+    },
+    "dev:player-2": {
+      "cache": false,
+      "persistent": true
+    },
+    "start:player-1": {
+      "cache": false,
+      "persistent": true
+    },
+    "start:player-2": {
       "cache": false,
       "persistent": true
     }

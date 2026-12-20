@@ -11,6 +11,8 @@
   "scripts": {
     "test": "turbo test",
     "dev": "turbo dev",
+    "multiplayer": "turbo run multiplayer --filter=multiplayer-host",
+    "multiplayer:e2e": "turbo run multiplayer:e2e --filter=multiplayer-host",
     "build": "turbo build",
     "lint": "biome check . && pnpm check:editor-workspace",
     "format": "biome check --write .",

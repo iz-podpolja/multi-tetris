@@ -5,6 +5,10 @@
       "path": "."
     },
     {
+      "name": "apps/multiplayer-host",
+      "path": "apps/multiplayer-host"
+    },
+    {
       "name": "apps/server",
       "path": "apps/server"
     },

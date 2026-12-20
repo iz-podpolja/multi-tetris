@@ -4,8 +4,13 @@
   "private": true,
   "scripts": {
     "dev": "next dev --turbopack",
+    "dev:player-1": "env NEXT_DIST_DIR=.next-player-1 next dev --turbopack --port 3000",
+    "dev:player-2": "env NEXT_DIST_DIR=.next-player-2 next dev --turbopack --port 3002",
     "build": "next build",
-    "start": "next start"
+    "build:e2e": "env NEXT_DIST_DIR=.next-e2e next build",
+    "start": "next start",
+    "start:player-1": "env NEXT_DIST_DIR=.next-e2e next start --port 3000",
+    "start:player-2": "env NEXT_DIST_DIR=.next-e2e next start --port 3002"
   },
   "dependencies": {
     "@react-three/fiber": "^9.8.2",

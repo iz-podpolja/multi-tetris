@@ -1,0 +1,17 @@
+{
+  "$schema": "https://v2-11-16.turborepo.dev/schema.json",
+  "extends": ["//"],
+  "tasks": {
+    "multiplayer": {
+      "cache": false,
+      "persistent": true,
+      "with": ["server#dev", "ui#dev:player-1", "ui#dev:player-2"]
+    },
+    "multiplayer:e2e": {
+      "cache": false,
+      "dependsOn": ["ui#build:e2e"],
+      "persistent": true,
+      "with": ["server#dev", "ui#start:player-1", "ui#start:player-2"]
+    }
+  }
+}

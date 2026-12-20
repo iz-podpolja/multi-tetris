@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Multiplayer host</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        font-family: sans-serif;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        min-height: 100vh;
+        background: #111;
+        color: #f5f5f5;
+      }
+
+      header {
+        padding: 0.75rem 1rem;
+        border-bottom: 1px solid #333;
+      }
+
+      h1 {
+        margin: 0;
+        font-size: 1rem;
+        font-weight: 600;
+      }
+
+      main {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 0.75rem;
+        height: calc(100vh - 3rem);
+        padding: 0.75rem;
+      }
+
+      section {
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+        border: 1px solid #333;
+        background: #1a1a1a;
+      }
+
+      h2 {
+        margin: 0;
+        padding: 0.5rem 0.75rem;
+        font-size: 0.875rem;
+        font-weight: 600;
+        border-bottom: 1px solid #333;
+      }
+
+      iframe {
+        flex: 1;
+        width: 100%;
+        border: 0;
+        background: #fff;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>Multiplayer host</h1>
+    </header>
+    <main>
+      <section>
+        <h2>Player 1</h2>
+        <iframe name="player-1" title="player-1" src="http://localhost:3000/"></iframe>
+      </section>
+      <section>
+        <h2>Player 2</h2>
+        <iframe name="player-2" title="player-2" src="http://localhost:3002/"></iframe>
+      </section>
+    </main>
+  </body>
+</html>
