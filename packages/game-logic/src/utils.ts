@@ -74,6 +74,20 @@ export function assert(value: boolean, message: string): asserts value {
   }
 }
 
+export const CELLS_PER_PLAYER = 10;
+export const BOARD_HEIGHT = 20;
+export const MAX_LEVEL = 15;
+export const LINES_PER_LEVEL = 10;
+
+export function gravityIntervalMs(level: number): number {
+  const cappedLevel = Math.min(MAX_LEVEL, Math.max(1, level));
+  return (0.8 - (cappedLevel - 1) * 0.007) ** (cappedLevel - 1) * 1000;
+}
+
+function levelFromLines(linesCleared: number): number {
+  return Math.min(MAX_LEVEL, 1 + Math.floor(linesCleared / LINES_PER_LEVEL));
+}
+
 // biome-ignore lint/correctness/useYield: infallible constructor
 export const createGame = Effect.fnUntraced(function* (playerCount: number) {
   return {
@@ -81,12 +95,14 @@ export const createGame = Effect.fnUntraced(function* (playerCount: number) {
     playerCount,
     state: GameStates.Created,
     board: {
-      width: 20 * playerCount,
-      height: 20,
+      width: CELLS_PER_PLAYER * playerCount,
+      height: BOARD_HEIGHT,
       blocks: {},
       pieces: {},
     },
     score: 0,
+    level: 1,
+    linesCleared: 0,
   } satisfies GameState;
 });
 
@@ -276,11 +292,19 @@ const getPlayerStateAndIndex = Effect.fnUntraced(function* (gameState: GameState
 
 const spawnPiece = Effect.fnUntraced(function* (gameState: GameState, playerId: PlayerId) {
   const { board, players } = gameState;
-  const { width } = board;
   const { playerState, playerIndex } = yield* getPlayerStateAndIndex(gameState, playerId);
-  const xSpawnPos = (width / gameState.playerCount) * (playerIndex + 1);
+  const xSpawnPos = playerIndex * CELLS_PER_PLAYER + CELLS_PER_PLAYER / 2;
   const [originX, originY] = pieces[playerState.nextPiece].origin;
   const translation: Position = [Math.round(xSpawnPos - originX), Math.round(originY)];
+  const spawnProbe: PieceState = {
+    type: playerState.nextPiece,
+    rotation: 0,
+    translation,
+  };
+  const lowestSpawnCell = Math.max(...getPiecePositionMatrix(spawnProbe).map(([, y]) => y));
+  if (lowestSpawnCell >= 0) {
+    translation[1] -= lowestSpawnCell + 1;
+  }
   const nextPieceState: PieceState = {
     type: playerState.nextPiece,
     rotation: 0,
@@ -352,6 +376,18 @@ export function isGameOver(boardState: BoardState): boolean {
   return !!Object.values(boardState.blocks).find((block) => (block?.position[1] ?? 0) < 0);
 }
 
+function withoutPiece(gameState: GameState, playerId: PlayerId): GameState {
+  const pieces = { ...gameState.board.pieces };
+  delete pieces[playerId];
+  return {
+    ...gameState,
+    board: {
+      ...gameState.board,
+      pieces,
+    },
+  };
+}
+
 export const lockPiece = Effect.fnUntraced(function* (
   gameState: GameState,
   playerId: PlayerId,
@@ -364,32 +400,38 @@ export const lockPiece = Effect.fnUntraced(function* (
   if (!pieceState) {
     return yield* new PieceNotFoundError({ playerId });
   }
-  const spawned = yield* spawnPiece(gameState, playerId);
-  const placed: Blocks = { ...spawned.board.blocks };
+  const placed: Blocks = { ...gameState.board.blocks };
   for (const block of matrixToBlocks(matrix, pieceState.type, playerId)) {
     placed[serializePosition(block.position)] = block;
   }
-  const { blocks, removed } = clearLines(placed, spawned.board.width);
+  const { blocks, removed } = clearLines(placed, gameState.board.width);
+  const clearedRows = new Set(removed.map((block) => block.position[1])).size;
+  const linesCleared = gameState.linesCleared + clearedRows;
   const earned = new Map<PlayerId, number>();
   for (const block of removed) {
     earned.set(block.owner, (earned.get(block.owner) ?? 0) + 10);
   }
-  const next: GameState = {
-    ...spawned,
-    score: spawned.score + removed.length * 10,
-    players: spawned.players.map((player) => {
-      const gain = earned.get(player.id) ?? 0;
-      return gain === 0 ? player : { ...player, score: player.score + gain };
-    }),
-    board: {
-      ...spawned.board,
-      blocks,
+  const locked = withoutPiece(
+    {
+      ...gameState,
+      score: gameState.score + removed.length * 10,
+      linesCleared,
+      level: levelFromLines(linesCleared),
+      players: gameState.players.map((player) => {
+        const gain = earned.get(player.id) ?? 0;
+        return gain === 0 ? player : { ...player, score: player.score + gain };
+      }),
+      board: {
+        ...gameState.board,
+        blocks,
+      },
     },
-  };
-  if (isGameOver(next.board)) {
-    return yield* finishGame(next);
+    playerId,
+  );
+  if (isGameOver(locked.board)) {
+    return yield* finishGame(locked);
   }
-  return next;
+  return yield* spawnPiece(locked, playerId);
 });
 
 export const applyMove = Effect.fnUntraced(function* (gameState: GameState, playerId: PlayerId, move: Move) {
@@ -432,12 +474,13 @@ export const tick = Effect.fnUntraced(function* (gameState: GameState) {
   if (gameState.state !== GameStates.Started) {
     return yield* new WrongPhaseError({ operation: 'tick', actual: gameState.state });
   }
-  const move: Move = {
-    posDelta: [0, 1],
-    rotation: 0,
-  };
   let next = gameState;
   for (const player of gameState.players) {
+    const pieceState = next.board.pieces[player.id];
+    const move: Move = {
+      posDelta: [0, 1],
+      rotation: pieceState?.rotation ?? 0,
+    };
     next = yield* applyMove(next, player.id, move);
     if (next.state === GameStates.Completed) {
       return next;

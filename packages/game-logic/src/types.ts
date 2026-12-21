@@ -72,6 +72,8 @@ export type GameState = {
   state: GameStates;
   board: BoardState;
   score: number;
+  level: number;
+  linesCleared: number;
 };
 
 export type Piece = {

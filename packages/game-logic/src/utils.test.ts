@@ -11,6 +11,7 @@ import {
   type GameState,
   GameStates,
   getPiecePositionMatrix,
+  gravityIntervalMs,
   lockPiece,
   type Move,
   MoveRejectedError,
@@ -59,18 +60,22 @@ function game(overrides: Partial<GameState> & Pick<GameState, 'state' | 'players
   return {
     playerCount: overrides.players.length,
     score: 0,
+    level: 1,
+    linesCleared: 0,
     ...overrides,
   };
 }
 
 describe('createGame', () => {
-  it('builds a created game whose width is 20 cells per player', () => {
+  it('builds a created game whose width is 10 cells per player', () => {
     const created = run(createGame(2));
     expect(created.state).toBe(GameStates.Created);
-    expect(created.board.width).toBe(40);
+    expect(created.board.width).toBe(20);
     expect(created.board.height).toBe(20);
     expect(created.players).toEqual([]);
     expect(created.score).toBe(0);
+    expect(created.level).toBe(1);
+    expect(created.linesCleared).toBe(0);
   });
 });
 
@@ -149,6 +154,43 @@ describe('startGame', () => {
     if (error instanceof WrongPhaseError) {
       expect(error.operation).toBe('startGame');
       expect(error.actual).toBe(GameStates.Started);
+    }
+  });
+
+  it('spawns the first piece inside a one-player board', () => {
+    const id = PlayerId('p1');
+    const created = run(createGame(1));
+    const joined = run(addPlayer(created, id, false));
+    const started = run(startGame(joined));
+    const pieceState = started.board.pieces[id];
+    expect(pieceState).toBeDefined();
+    if (!pieceState) return;
+    for (const [x, y] of getPiecePositionMatrix(pieceState)) {
+      expect(x).toBeGreaterThanOrEqual(0);
+      expect(x).toBeLessThan(started.board.width);
+      expect(y).toBeLessThan(0);
+    }
+  });
+
+  it('spawns each player in the center of their region', () => {
+    const first = PlayerId('p1');
+    const second = PlayerId('p2');
+    const created = run(createGame(2));
+    const withFirst = run(addPlayer(created, first, false));
+    const withSecond = run(addPlayer(withFirst, second, false));
+    const started = run(startGame(withSecond));
+    const firstPiece = started.board.pieces[first];
+    const secondPiece = started.board.pieces[second];
+    expect(firstPiece).toBeDefined();
+    expect(secondPiece).toBeDefined();
+    if (!firstPiece || !secondPiece) return;
+    for (const [x] of getPiecePositionMatrix(firstPiece)) {
+      expect(x).toBeGreaterThanOrEqual(0);
+      expect(x).toBeLessThan(10);
+    }
+    for (const [x] of getPiecePositionMatrix(secondPiece)) {
+      expect(x).toBeGreaterThanOrEqual(10);
+      expect(x).toBeLessThan(20);
     }
   });
 });
@@ -259,7 +301,79 @@ describe('lockPiece', () => {
     expect(locked.board.blocks[serializePosition(above)]).toBeUndefined();
     expect(locked.score).toBe(40);
     expect(locked.players[0]?.score).toBe(40);
+    expect(locked.linesCleared).toBe(1);
+    expect(locked.level).toBe(1);
     expect(locked.state).toBe(GameStates.Started);
+  });
+
+  it('raises the level after 10 cleared rows and caps gravity at level 15', () => {
+    const resting = piece(Tetronimoes.I, [0, 0]);
+    const matrix = getPiecePositionMatrix(resting);
+    const started = game({
+      state: GameStates.Started,
+      players: [player(id, Tetronimoes.O)],
+      playerCount: 1,
+      linesCleared: 9,
+      board: {
+        width: 4,
+        height: 20,
+        blocks: {},
+        pieces: { [id]: resting },
+      },
+    });
+    const locked = run(lockPiece(started, id, matrix));
+    expect(locked.linesCleared).toBe(10);
+    expect(locked.level).toBe(2);
+    expect(gravityIntervalMs(1)).toBeCloseTo(1000);
+    expect(gravityIntervalMs(15)).toBeCloseTo(gravityIntervalMs(20));
+  });
+
+  it('keeps playing when the next piece enters above a high stack, then ends after that piece locks', () => {
+    const nextPiece = Tetronimoes.O;
+    const blocks: Blocks = {};
+    for (let y = 0; y < 20; y++) {
+      for (let x = 1; x < 9; x++) {
+        const position: Position = [x, y];
+        blocks[serializePosition(position)] = block(position, id);
+      }
+    }
+    const resting = piece(Tetronimoes.I, [7, 16], 1);
+    const started = game({
+      state: GameStates.Started,
+      players: [player(id, nextPiece)],
+      playerCount: 1,
+      board: {
+        width: 10,
+        height: 20,
+        blocks,
+        pieces: { [id]: resting },
+      },
+    });
+    const spawned = run(lockPiece(started, id, getPiecePositionMatrix(resting)));
+    expect(spawned.state).toBe(GameStates.Started);
+    const incoming = spawned.board.pieces[id];
+    expect(incoming).toBeDefined();
+    if (!incoming) return;
+    for (const [, y] of getPiecePositionMatrix(incoming)) {
+      expect(y).toBeLessThan(0);
+    }
+
+    let current = spawned;
+    for (let step = 0; step < 8 && current.state === GameStates.Started; step++) {
+      current = run(tick(current));
+    }
+    expect(current.state).toBe(GameStates.Completed);
+    expect(current.board.pieces[id]).toBeUndefined();
+    const lockedFinalCells = Object.values(current.board.blocks).filter((entry) => entry?.from === nextPiece);
+    expect(lockedFinalCells.length).toBeGreaterThan(0);
+    for (const cell of lockedFinalCells) {
+      expect(cell).toBeDefined();
+      if (!cell) continue;
+      const occupants = Object.values(current.board.blocks).filter(
+        (entry) => entry && serializePosition(entry.position) === serializePosition(cell.position),
+      );
+      expect(occupants).toHaveLength(1);
+    }
   });
 
   it('finishes the game when a locked block is above the board', () => {
@@ -318,6 +432,23 @@ describe('tick', () => {
     const ticked = run(tick(started));
     expect(ticked.state).toBe(GameStates.Completed);
     expect(ticked.board.pieces[second]?.translation).toEqual([5, 5]);
+  });
+
+  it('moves a piece down without resetting its rotation', () => {
+    const id = PlayerId('p1');
+    const started = game({
+      state: GameStates.Started,
+      players: [player(id)],
+      board: {
+        width: 10,
+        height: 20,
+        blocks: {},
+        pieces: { [id]: piece(Tetronimoes.T, [3, 4], 1) },
+      },
+    });
+    const ticked = run(tick(started));
+    expect(ticked.board.pieces[id]?.rotation).toBe(1);
+    expect(ticked.board.pieces[id]?.translation).toEqual([3, 5]);
   });
 });
 

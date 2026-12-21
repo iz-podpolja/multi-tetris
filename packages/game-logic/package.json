@@ -17,5 +17,8 @@
   "dependencies": {
     "effect": "^4.2.1"
   },
-  "type": "module"
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  }
 }

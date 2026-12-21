@@ -10,10 +10,12 @@
     "build:e2e": "env NEXT_DIST_DIR=.next-e2e next build",
     "start": "next start",
     "start:player-1": "env NEXT_DIST_DIR=.next-e2e next start --port 3000",
-    "start:player-2": "env NEXT_DIST_DIR=.next-e2e next start --port 3002"
+    "start:player-2": "env NEXT_DIST_DIR=.next-e2e next start --port 3002",
+    "test": "vitest run"
   },
   "dependencies": {
     "@react-three/fiber": "^9.8.2",
+    "effect": "^4.2.1",
     "game-logic": "workspace:*",
     "networking": "workspace:*",
     "next": "^16.5.2",
@@ -23,14 +25,23 @@
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4.3.5",
+    "@tailwindcss/vite": "^4.3.5",
+    "@testing-library/dom": "^10.4.2",
+    "@testing-library/react": "^16.3.3",
     "@types/node": "catalog:",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "@types/three": "^0.187.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "@vitest/browser-playwright": "^5.1.2",
     "database": "workspace:*",
     "game-logic": "workspace:*",
+    "jsdom": "^31.3.0",
+    "playwright": "^1.66.1",
     "postcss": "^8.5.35",
     "tailwindcss": "^4.3.5",
-    "typescript": "catalog:"
+    "typescript": "catalog:",
+    "vitest": "^5.1.2",
+    "vitest-browser-react": "^2.3.0"
   }
 }

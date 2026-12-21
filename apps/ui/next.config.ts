@@ -6,7 +6,7 @@ const nextConfig: NextConfig = {
   experimental: {
     agentUpgrade: false,
   },
-  transpilePackages: ['three'],
+  transpilePackages: ['three', 'game-logic', 'effect'],
   cacheComponents: true,
   partialPrefetching: true,
 };
