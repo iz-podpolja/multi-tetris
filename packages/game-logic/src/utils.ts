@@ -68,6 +68,12 @@ export class WrongPhaseError extends Schema.TaggedError<WrongPhaseError>()('Wron
   actual: Schema.Literals(gameStateLiterals),
 }) {}
 
+export class InvalidPlayerCountError extends Schema.TaggedError<InvalidPlayerCountError>()('InvalidPlayerCountError', {
+  playerCount: Schema.Number,
+  min: Schema.Number,
+  max: Schema.Number,
+}) {}
+
 export function assert(value: boolean, message: string): asserts value {
   if (!value) {
     throw new Error(message);
@@ -76,6 +82,8 @@ export function assert(value: boolean, message: string): asserts value {
 
 export const CELLS_PER_PLAYER = 10;
 export const BOARD_HEIGHT = 20;
+export const MIN_PLAYERS = 1;
+export const MAX_PLAYERS = 8;
 export const MAX_LEVEL = 15;
 export const LINES_PER_LEVEL = 10;
 
@@ -88,8 +96,10 @@ function levelFromLines(linesCleared: number): number {
   return Math.min(MAX_LEVEL, 1 + Math.floor(linesCleared / LINES_PER_LEVEL));
 }
 
-// biome-ignore lint/correctness/useYield: infallible constructor
 export const createGame = Effect.fnUntraced(function* (playerCount: number) {
+  if (!Number.isInteger(playerCount) || playerCount < MIN_PLAYERS || playerCount > MAX_PLAYERS) {
+    return yield* new InvalidPlayerCountError({ playerCount, min: MIN_PLAYERS, max: MAX_PLAYERS });
+  }
   return {
     players: [],
     playerCount,

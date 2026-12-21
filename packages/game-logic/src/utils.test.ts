@@ -12,6 +12,7 @@ import {
   GameStates,
   getPiecePositionMatrix,
   gravityIntervalMs,
+  InvalidPlayerCountError,
   lockPiece,
   type Move,
   MoveRejectedError,
@@ -76,6 +77,19 @@ describe('createGame', () => {
     expect(created.score).toBe(0);
     expect(created.level).toBe(1);
     expect(created.linesCleared).toBe(0);
+  });
+
+  it('accepts one and eight players', () => {
+    expect(run(createGame(1)).playerCount).toBe(1);
+    expect(run(createGame(8)).board.width).toBe(80);
+  });
+
+  it('rejects player counts outside 1 through 8', () => {
+    for (const playerCount of [0, 9, 1.5, -1]) {
+      const error = runError(createGame(playerCount));
+      expect(error).toBeInstanceOf(InvalidPlayerCountError);
+      expect(error._tag).toBe('InvalidPlayerCountError');
+    }
   });
 });
 

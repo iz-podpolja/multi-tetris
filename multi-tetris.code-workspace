@@ -27,6 +27,10 @@
     {
       "name": "packages/networking",
       "path": "packages/networking"
+    },
+    {
+      "name": "packages/protocol",
+      "path": "packages/protocol"
     }
   ],
   "settings": {

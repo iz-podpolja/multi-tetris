@@ -1,0 +1,25 @@
+{
+  "name": "protocol",
+  "version": "0.0.0",
+  "private": true,
+  "files": [
+    "src/**/*"
+  ],
+  "scripts": {
+    "dev": "echo 'Add dev script here'",
+    "build": "echo 'Add build script here'",
+    "test": "vitest run",
+    "lint": "echo 'Add lint script here'"
+  },
+  "devDependencies": {
+    "vitest": "^5.1.2"
+  },
+  "dependencies": {
+    "effect": "^4.2.1",
+    "game-logic": "workspace:*"
+  },
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  }
+}
