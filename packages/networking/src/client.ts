@@ -10,6 +10,7 @@ import {
   encodeControlMessage,
 } from './shared/batch';
 import { copyBytes, encodeControl, parseControl, type SignalControl } from './shared/control';
+import { resolveLimits } from './shared/limits';
 import { normalizePath } from './shared/path';
 import { resolveTimers } from './shared/timers';
 
@@ -93,7 +94,9 @@ export type NetworkingTimers = {
   readonly reconnectStableMs?: number;
 };
 
-export type NetworkingClientLimits = {
+export type NetworkingLimits = {
+  readonly messageBytes?: number;
+  readonly queueBytes?: number;
   readonly p2pMessageBytes?: number;
   readonly peerQueueBytes?: number;
 };
@@ -104,7 +107,7 @@ export type NetworkingClientOptions = {
   readonly sendCookies?: boolean;
   readonly iceServers?: ReadonlyArray<RTCIceServer>;
   readonly timers?: NetworkingTimers;
-  readonly limits?: NetworkingClientLimits;
+  readonly limits?: NetworkingLimits;
 };
 
 export type NetworkingClient = {
@@ -113,7 +116,7 @@ export type NetworkingClient = {
   close: () => Effect.Effect<void>;
   join: (roomId: string) => Effect.Effect<void, JoinRefusedError | NotConnectedError>;
   leave: (roomId: string) => Effect.Effect<void, NotConnectedError>;
-  send: (bytes: Uint8Array) => Effect.Effect<void, NotConnectedError>;
+  send: (bytes: Uint8Array) => Effect.Effect<void, NotConnectedError | MessageTooLargeError>;
   sendToPeer: (
     connectionId: string,
     bytes: Uint8Array,
@@ -179,6 +182,7 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
   const wsUrl = websocketUrl(options.url, path);
   const credentials: RequestCredentials = options.sendCookies === true ? 'include' : 'omit';
   const timers = resolveTimers(options.timers);
+  const limits = resolveLimits(options.limits);
   const iceServers = options.iceServers ?? defaultIceServers;
   const p2pMessageBytes =
     typeof options.limits?.p2pMessageBytes === 'number' && options.limits.p2pMessageBytes >= 0
@@ -390,6 +394,11 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
   };
 
   const handleApp = (bytes: Uint8Array): void => {
+    if (bytes.byteLength > limits.messageBytes) {
+      transport?.close();
+      loseConnection();
+      return;
+    }
     publish(pubsub, { _tag: 'MessageReceived', bytes: copyBytes(bytes) });
   };
 
@@ -574,6 +583,9 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
           if (response.status === 204) {
             continue;
           }
+          if (response.status === 403) {
+            return;
+          }
           if (!response.ok) {
             throw new Error('poll failed');
           }
@@ -614,6 +626,10 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
             '/send',
             encodeBatch({ seq: current.seq, ack: lastServerSeq, messages: current.messages }),
           );
+          if (response.status === 403) {
+            loseConnection();
+            return;
+          }
           if (!response.ok) {
             throw new Error('send failed');
           }
@@ -844,11 +860,14 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
         syncMesh();
         return Effect.void;
       }),
-    send: (bytes) =>
-      Effect.suspend(() => {
+    send: (bytes): Effect.Effect<void, NotConnectedError | MessageTooLargeError> =>
+      Effect.suspend((): Effect.Effect<void, NotConnectedError | MessageTooLargeError> => {
         const current = requireTransport();
         if (current === undefined) {
           return Effect.fail(new NotConnectedError());
+        }
+        if (bytes.byteLength > limits.messageBytes) {
+          return Effect.fail(new MessageTooLargeError({ byteLength: bytes.byteLength, limit: limits.messageBytes }));
         }
         current.sendApp(bytes);
         return Effect.void;

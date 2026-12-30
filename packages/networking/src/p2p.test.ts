@@ -113,7 +113,8 @@ describe('P2P mesh', () => {
   async function closePeerLink(page: Page, index = 0): Promise<void> {
     await page.evaluate((peerIndex) => {
       const pcs = (window as unknown as { __pcs?: Array<RTCPeerConnection> }).__pcs ?? [];
-      pcs[peerIndex]?.close();
+      const live = pcs.filter((pc) => pc.connectionState !== 'closed');
+      live[peerIndex]?.close();
     }, index);
   }
 

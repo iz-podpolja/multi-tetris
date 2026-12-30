@@ -21,6 +21,7 @@ type Harness = {
   join: (roomId: string) => Promise<JoinResult>;
   leave: (roomId: string) => Promise<SendResult>;
   send: (bytes: ReadonlyArray<number>) => Promise<SendResult>;
+  sendFilled: (length: number) => Promise<SendResult>;
   sendToPeer: (connectionId: string, bytes: ReadonlyArray<number>) => Promise<SendResult>;
 };
 
@@ -107,6 +108,14 @@ const harness: Harness = {
   async send(bytes) {
     try {
       await Effect.runPromise(requireClient().send(new Uint8Array(bytes)));
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, tag: errorTag(error) };
+    }
+  },
+  async sendFilled(length) {
+    try {
+      await Effect.runPromise(requireClient().send(new Uint8Array(length)));
       return { ok: true };
     } catch (error) {
       return { ok: false, tag: errorTag(error) };
