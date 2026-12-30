@@ -1,4 +1,5 @@
 import { copyBytes, type IceCandidateInit, type SignalControl } from '../shared/control';
+import { defaultP2pMessageBytes, defaultPeerQueueBytes } from '../shared/limits';
 
 export type MeshSignal = {
   readonly attempt: number;
@@ -22,7 +23,7 @@ export type MeshSendResult = 'ok' | 'unavailable' | 'too-large' | 'dropped';
 type PeerLink = {
   readonly peerId: string;
   attempt: number;
-  pc: RTCPeerConnection | undefined;
+  peerConnection: RTCPeerConnection | undefined;
   channel: RTCDataChannel | undefined;
   opened: boolean;
   pendingCandidates: Array<IceCandidateInit | null>;
@@ -34,8 +35,7 @@ type PeerLink = {
 const retryDelaysMs = [1_000, 2_000, 4_000] as const;
 
 export const defaultIceServers: ReadonlyArray<RTCIceServer> = [{ urls: 'stun:stun.cloudflare.com' }];
-export const defaultP2pMessageBytes = 16 * 1024;
-export const defaultPeerQueueBytes = 64 * 1024;
+export { defaultP2pMessageBytes, defaultPeerQueueBytes };
 
 function channelOpen(channel: RTCDataChannel | undefined): channel is RTCDataChannel {
   return channel !== undefined && channel.readyState === 'open';
@@ -57,9 +57,9 @@ export function createMesh(options: MeshOptions) {
 
   const closePeerConnection = (link: PeerLink): void => {
     const channel = link.channel;
-    const pc = link.pc;
+    const peerConnection = link.peerConnection;
     link.channel = undefined;
-    link.pc = undefined;
+    link.peerConnection = undefined;
     link.pendingCandidates = [];
     if (channel !== undefined) {
       channel.onopen = null;
@@ -72,13 +72,13 @@ export function createMesh(options: MeshOptions) {
         // already closed
       }
     }
-    if (pc !== undefined) {
-      pc.onicecandidate = null;
-      pc.ondatachannel = null;
-      pc.onconnectionstatechange = null;
-      pc.oniceconnectionstatechange = null;
+    if (peerConnection !== undefined) {
+      peerConnection.onicecandidate = null;
+      peerConnection.ondatachannel = null;
+      peerConnection.onconnectionstatechange = null;
+      peerConnection.oniceconnectionstatechange = null;
       try {
-        pc.close();
+        peerConnection.close();
       } catch {
         // already closed
       }
@@ -170,14 +170,14 @@ export function createMesh(options: MeshOptions) {
   };
 
   const flushCandidates = async (link: PeerLink): Promise<void> => {
-    const pc = link.pc;
-    if (pc === undefined || pc.remoteDescription === null) {
+    const peerConnection = link.peerConnection;
+    if (peerConnection === undefined || peerConnection.remoteDescription === null) {
       return;
     }
     const pending = link.pendingCandidates.splice(0);
     for (const candidate of pending) {
       try {
-        await pc.addIceCandidate(candidate);
+        await peerConnection.addIceCandidate(candidate);
       } catch {
         // late or invalid candidates are ignored
       }
@@ -185,10 +185,10 @@ export function createMesh(options: MeshOptions) {
   };
 
   const createPeerConnection = (link: PeerLink): RTCPeerConnection => {
-    const pc = new RTCPeerConnection({ iceServers: [...options.iceServers] });
-    link.pc = pc;
-    pc.onicecandidate = (event) => {
-      if (closed || peers.get(link.peerId) !== link || link.pc !== pc) {
+    const peerConnection = new RTCPeerConnection({ iceServers: [...options.iceServers] });
+    link.peerConnection = peerConnection;
+    peerConnection.onicecandidate = (event) => {
+      if (closed || peers.get(link.peerId) !== link || link.peerConnection !== peerConnection) {
         return;
       }
       options.sendSignal(link.peerId, {
@@ -197,21 +197,21 @@ export function createMesh(options: MeshOptions) {
         candidate: event.candidate === null ? null : event.candidate.toJSON(),
       });
     };
-    pc.ondatachannel = (event) => {
-      if (closed || peers.get(link.peerId) !== link || link.pc !== pc) {
+    peerConnection.ondatachannel = (event) => {
+      if (closed || peers.get(link.peerId) !== link || link.peerConnection !== peerConnection) {
         return;
       }
       attachChannel(link, event.channel);
     };
-    pc.onconnectionstatechange = () => {
-      if (closed || peers.get(link.peerId) !== link || link.pc !== pc) {
+    peerConnection.onconnectionstatechange = () => {
+      if (closed || peers.get(link.peerId) !== link || link.peerConnection !== peerConnection) {
         return;
       }
-      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+      if (peerConnection.connectionState === 'failed' || peerConnection.connectionState === 'closed') {
         failLink(link);
       }
     };
-    return pc;
+    return peerConnection;
   };
 
   const startAttempt = (link: PeerLink): void => {
@@ -227,23 +227,28 @@ export function createMesh(options: MeshOptions) {
       return;
     }
     link.attempt += 1;
-    const pc = createPeerConnection(link);
-    const channel = pc.createDataChannel('p2p', { ordered: false, maxRetransmits: 0 });
+    const peerConnection = createPeerConnection(link);
+    const channel = peerConnection.createDataChannel('p2p', { ordered: false, maxRetransmits: 0 });
     attachChannel(link, channel);
     void (async () => {
       try {
-        const offer = await pc.createOffer();
-        if (closed || peers.get(link.peerId) !== link || link.pc !== pc) {
+        const offer = await peerConnection.createOffer();
+        if (closed || peers.get(link.peerId) !== link || link.peerConnection !== peerConnection) {
           return;
         }
-        await pc.setLocalDescription(offer);
-        if (closed || peers.get(link.peerId) !== link || link.pc !== pc || pc.localDescription === null) {
+        await peerConnection.setLocalDescription(offer);
+        if (
+          closed ||
+          peers.get(link.peerId) !== link ||
+          link.peerConnection !== peerConnection ||
+          peerConnection.localDescription === null
+        ) {
           return;
         }
         options.sendSignal(link.peerId, {
           attempt: link.attempt,
           kind: 'offer',
-          sdp: pc.localDescription.sdp,
+          sdp: peerConnection.localDescription.sdp,
         });
       } catch {
         failLink(link);
@@ -259,7 +264,7 @@ export function createMesh(options: MeshOptions) {
     const link: PeerLink = {
       peerId,
       attempt: 0,
-      pc: undefined,
+      peerConnection: undefined,
       channel: undefined,
       opened: false,
       pendingCandidates: [],
@@ -285,11 +290,11 @@ export function createMesh(options: MeshOptions) {
       link.attempt = signal.attempt;
       createPeerConnection(link);
     }
-    if (link.pc === undefined) {
+    if (link.peerConnection === undefined) {
       createPeerConnection(link);
     }
-    const pc = link.pc;
-    if (pc === undefined) {
+    const peerConnection = link.peerConnection;
+    if (peerConnection === undefined) {
       return;
     }
     try {
@@ -297,37 +302,37 @@ export function createMesh(options: MeshOptions) {
         if (shouldOffer(from)) {
           return;
         }
-        await pc.setRemoteDescription({ type: 'offer', sdp: signal.sdp });
+        await peerConnection.setRemoteDescription({ type: 'offer', sdp: signal.sdp });
         await flushCandidates(link);
-        const answer = await pc.createAnswer();
-        if (closed || peers.get(from) !== link || link.pc !== pc) {
+        const answer = await peerConnection.createAnswer();
+        if (closed || peers.get(from) !== link || link.peerConnection !== peerConnection) {
           return;
         }
-        await pc.setLocalDescription(answer);
-        if (pc.localDescription === null) {
+        await peerConnection.setLocalDescription(answer);
+        if (peerConnection.localDescription === null) {
           return;
         }
         options.sendSignal(from, {
           attempt: link.attempt,
           kind: 'answer',
-          sdp: pc.localDescription.sdp,
+          sdp: peerConnection.localDescription.sdp,
         });
         return;
       }
       if (signal.kind === 'answer' && signal.sdp !== undefined) {
-        if (!shouldOffer(from) || pc.signalingState !== 'have-local-offer') {
+        if (!shouldOffer(from) || peerConnection.signalingState !== 'have-local-offer') {
           return;
         }
-        await pc.setRemoteDescription({ type: 'answer', sdp: signal.sdp });
+        await peerConnection.setRemoteDescription({ type: 'answer', sdp: signal.sdp });
         await flushCandidates(link);
         return;
       }
       if (signal.kind === 'candidate') {
-        if (pc.remoteDescription === null) {
+        if (peerConnection.remoteDescription === null) {
           link.pendingCandidates.push(signal.candidate ?? null);
           return;
         }
-        await pc.addIceCandidate(signal.candidate ?? null);
+        await peerConnection.addIceCandidate(signal.candidate ?? null);
       }
     } catch {
       failLink(link);
@@ -379,9 +384,6 @@ export function createMesh(options: MeshOptions) {
       }
       link.channel.send(copyBytes(bytes));
       return 'ok';
-    },
-    isOpen(peerId: string): boolean {
-      return channelOpen(peers.get(peerId)?.channel);
     },
     closeAll() {
       closed = true;

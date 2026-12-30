@@ -1,4 +1,4 @@
-export type NetworkingTimers = {
+export type ClientNetworkingTimers = {
   readonly pingIntervalMs?: number;
   readonly disconnectLimitMs?: number;
   readonly pollHoldMs?: number;
@@ -6,9 +6,17 @@ export type NetworkingTimers = {
   readonly reconnectInitialMaxMs?: number;
   readonly reconnectMaxDelayMs?: number;
   readonly reconnectStableMs?: number;
+};
+
+export type ServerNetworkingTimers = {
+  readonly pingIntervalMs?: number;
+  readonly disconnectLimitMs?: number;
+  readonly pollHoldMs?: number;
   readonly leaseRenewMs?: number;
   readonly leaseExpireMs?: number;
 };
+
+export type NetworkingTimers = ClientNetworkingTimers & ServerNetworkingTimers;
 
 export type ResolvedNetworkingTimers = {
   readonly pingIntervalMs: number;

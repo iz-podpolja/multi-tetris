@@ -649,6 +649,49 @@ describe('Silent Connection detection', () => {
     await Effect.runPromise(networking.stop());
   }, 10_000);
 
+  it('emits Disconnected when polling requests fail immediately, then reconnects', async () => {
+    const pollingTimers = {
+      ...timers,
+      pollHoldMs: 80,
+      disconnectLimitMs: 120,
+    };
+    const httpServer = createHostServer(harnessSource);
+    servers.push(httpServer);
+    const port = await listen(httpServer);
+    const origin = `http://127.0.0.1:${port}`;
+    const networking = createNetworkingServer({
+      httpServer,
+      authorizeJoin: () => true,
+      timers: pollingTimers,
+    });
+    await Effect.runPromise(networking.start());
+    const page = await openHarness(browser, origin);
+    pages.push(page);
+    await page.routeWebSocket(/.*/, (ws) => {
+      void ws.close();
+    });
+    const firstId = await createAndConnect(page, origin, { timers: pollingTimers });
+    expect(await harnessJoin(page, 'game-1')).toEqual({ ok: true });
+    await waitForRoster(page, 'game-1', [firstId]);
+
+    await page.route(`${origin}/networking/poll`, (route) => {
+      void route.abort();
+    });
+    await page.route(`${origin}/networking/send`, (route) => {
+      void route.abort();
+    });
+    await waitForHarnessEvent(page, 'Disconnected', 5_000);
+    await page.unroute(`${origin}/networking/poll`);
+    await page.unroute(`${origin}/networking/send`);
+    const connected = await waitForHarnessEventCount(page, 'Connected', 2, 8_000);
+    const secondId = connected[1]?.connectionId ?? '';
+    expect(secondId).not.toBe(firstId);
+    await waitForRoster(page, 'game-1', [secondId]);
+
+    await harnessClose(page);
+    await Effect.runPromise(networking.stop());
+  }, 15_000);
+
   it('reconnects a polling client after a drop, rejoins Rooms, and uses a new Connection id', async () => {
     const pollingTimers = {
       ...timers,

@@ -1,33 +1,29 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { Server as HttpServer, IncomingMessage, ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
-import { Effect, Exit, PubSub, Schema, Stream } from 'effect';
+import { Effect, PubSub, Schema, Stream } from 'effect';
 import { type RawData, type WebSocket, WebSocketServer } from 'ws';
 import { AdapterError } from './server/adapter-error';
 import { createMemoryBus, type NetworkingBus, type NetworkingBusPayload } from './server/bus';
 import { defaultCheckOrigin, headerValue } from './server/origin';
 import { createMemoryStore, type NetworkingStore } from './server/store';
 import {
-  appKind,
   type BatchMessage,
-  controlKind,
   decodeBatch,
   encodeAppMessage,
   encodeBatch,
   encodeControlMessage,
+  forEachBatchMessage,
 } from './shared/batch';
 import { copyBytes, encodeControl, parseControl } from './shared/control';
-import { resolveLimits } from './shared/limits';
+import { MessageTooLargeError } from './shared/errors';
+import { connectionIdHeader, connectionSecretHeader } from './shared/headers';
+import { resolveLimits, type ServerNetworkingLimits } from './shared/limits';
 import { isUnderPath, normalizePath, pathnameOf } from './shared/path';
-import { resolveTimers } from './shared/timers';
+import { resolveTimers, type ServerNetworkingTimers } from './shared/timers';
 
 export class UnknownConnectionError extends Schema.TaggedError<UnknownConnectionError>()('UnknownConnectionError', {
   connectionId: Schema.String,
-}) {}
-
-export class MessageTooLargeError extends Schema.TaggedError<MessageTooLargeError>()('MessageTooLargeError', {
-  byteLength: Schema.Number,
-  limit: Schema.Number,
 }) {}
 
 export {
@@ -42,7 +38,7 @@ export {
   type NetworkingStore,
   type StoreConnection,
 } from './server/store';
-export { AdapterError };
+export { AdapterError, MessageTooLargeError };
 
 export type CheckOrigin = (origin: string | undefined, host: string | undefined) => boolean;
 
@@ -66,22 +62,8 @@ export type NetworkingServerEvent = ConnectionOpened | ConnectionClosed | Messag
 
 export type AuthorizeJoin = (connectionId: string, roomId: string) => boolean;
 
-export type NetworkingTimers = {
-  readonly pingIntervalMs?: number;
-  readonly disconnectLimitMs?: number;
-  readonly pollHoldMs?: number;
-  readonly websocketWaitMs?: number;
-  readonly reconnectInitialMaxMs?: number;
-  readonly reconnectMaxDelayMs?: number;
-  readonly reconnectStableMs?: number;
-  readonly leaseRenewMs?: number;
-  readonly leaseExpireMs?: number;
-};
-
-export type NetworkingLimits = {
-  readonly messageBytes?: number;
-  readonly queueBytes?: number;
-};
+export type NetworkingTimers = ServerNetworkingTimers;
+export type NetworkingLimits = ServerNetworkingLimits;
 
 export type NetworkingServerOptions = {
   readonly httpServer: HttpServer;
@@ -114,7 +96,7 @@ type LiveConnection = {
   sendControl: (message: Parameters<typeof encodeControl>[0]) => void;
   sendApp: (bytes: Uint8Array) => void;
   close: () => void;
-  touch: () => void;
+  resetSilenceTimer: () => void;
   stopWatching: () => void;
 };
 
@@ -122,6 +104,7 @@ type PollingState = {
   outbound: Array<BatchMessage>;
   outboundSeq: number;
   lastClientSeq: number;
+  lastClientPollSeq: number;
   lastClientAck: number;
   unacked: { seq: number; bytes: Uint8Array } | undefined;
   held: ServerResponse | undefined;
@@ -129,9 +112,6 @@ type PollingState = {
   holdTimer: ReturnType<typeof setTimeout> | undefined;
   disconnectTimer: ReturnType<typeof setTimeout> | undefined;
 };
-
-const connectionIdHeader = 'x-networking-connection-id';
-const connectionSecretHeader = 'x-networking-connection-secret';
 
 function publish(pubsub: PubSub.PubSub<NetworkingServerEvent>, event: NetworkingServerEvent): void {
   Effect.runSync(PubSub.publish(pubsub, event));
@@ -246,24 +226,22 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
   let websocketServer: WebSocketServer | undefined;
   let unsubscribeBus: (() => void) | undefined;
   let leaseTimer: ReturnType<typeof setInterval> | undefined;
+  let adapterFailure: AdapterError | undefined;
 
-  const runAdapter = <A>(effect: Effect.Effect<A, AdapterError>): Promise<A> => {
-    const exit = Effect.runSyncExit(effect);
-    if (Exit.isSuccess(exit)) {
-      return Promise.resolve(exit.value);
-    }
-    return Effect.runPromise(effect);
+  const rememberAdapterFailure = (error: unknown): AdapterError => {
+    const failure =
+      error instanceof AdapterError ? error : new AdapterError({ adapter: 'store', reason: 'adapter failed' });
+    adapterFailure = failure;
+    return failure;
   };
 
-  const runAdapterNow = <A>(effect: Effect.Effect<A, AdapterError>): A | Promise<A> => {
-    const exit = Effect.runSyncExit(effect);
-    if (Exit.isSuccess(exit)) {
-      return exit.value;
+  const throwIfAdapterFailed = (): void => {
+    if (adapterFailure !== undefined) {
+      throw adapterFailure;
     }
-    return Effect.runPromise(effect);
   };
 
-  const settleAdapter = async <A>(value: A | Promise<A>): Promise<A> => value;
+  const runAdapter = <A>(effect: Effect.Effect<A, AdapterError>): Promise<A> => Effect.runPromise(effect);
 
   const shareRoom = async (left: string, right: string): Promise<boolean> => {
     const leftRooms = await runAdapter(store.roomsOf(left));
@@ -326,7 +304,7 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
     except: string | undefined,
     message: Parameters<typeof encodeControl>[0],
   ): Promise<void> => {
-    const members = await settleAdapter(runAdapterNow(store.members(roomId)));
+    const members = await runAdapter(store.members(roomId));
     for (const memberId of members) {
       if (memberId === except) {
         continue;
@@ -365,15 +343,22 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
     }
     dropLocal(connectionId);
     try {
-      const roomsLeft = await settleAdapter(runAdapterNow(store.leaveAllRooms(connectionId)));
-      await settleAdapter(runAdapterNow(store.removeConnection(connectionId)));
+      const roomsLeft = await runAdapter(store.leaveAllRooms(connectionId));
+      await runAdapter(store.removeConnection(connectionId));
       for (const room of roomsLeft) {
         void notifyRoom(room.roomId, undefined, { type: 'memberLeft', roomId: room.roomId, connectionId });
       }
-    } catch {
-      // Membership cleanup is best-effort after the live link is gone.
+    } catch (error) {
+      publish(pubsub, { _tag: 'ConnectionClosed', connectionId });
+      throw rememberAdapterFailure(error);
     }
     publish(pubsub, { _tag: 'ConnectionClosed', connectionId });
+  };
+
+  const dropConnectionInBackground = (connectionId: string): void => {
+    void dropConnection(connectionId).catch(() => {
+      // Host observes the store failure on the next send, broadcast, or stop.
+    });
   };
 
   const reapProcess = async (expiredProcessId: string): Promise<void> => {
@@ -443,7 +428,7 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
       return;
     }
     previous.close();
-    void dropConnection(payload.connectionId);
+    dropConnectionInBackground(payload.connectionId);
   };
 
   const handleControl = async (connectionId: string, text: string): Promise<void> => {
@@ -467,21 +452,27 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
         return;
       }
       try {
-        const members = await settleAdapter(runAdapterNow(store.joinRoom(connectionId, message.roomId)));
+        const members = await runAdapter(store.joinRoom(connectionId, message.roomId));
         connection.sendControl({ type: 'roster', roomId: message.roomId, connectionIds: members });
         void notifyRoom(message.roomId, connectionId, {
           type: 'memberJoined',
           roomId: message.roomId,
           connectionId,
         });
-      } catch {
-        connection.sendControl({ type: 'joinRefused', roomId: message.roomId });
+      } catch (error) {
+        rememberAdapterFailure(error);
+        connection.close();
+        try {
+          await dropConnection(connectionId);
+        } catch {
+          // Host observes the store failure on the next send, broadcast, or stop.
+        }
       }
       return;
     }
     if (message.type === 'leave') {
       try {
-        if (!(await settleAdapter(runAdapterNow(store.leaveRoom(connectionId, message.roomId))))) {
+        if (!(await runAdapter(store.leaveRoom(connectionId, message.roomId)))) {
           return;
         }
         void notifyRoom(message.roomId, undefined, { type: 'memberLeft', roomId: message.roomId, connectionId });
@@ -500,7 +491,11 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
           return;
         }
         previous.close();
-        await dropConnection(message.connectionId);
+        try {
+          await dropConnection(message.connectionId);
+        } catch {
+          // Host observes the store failure on the next send, broadcast, or stop.
+        }
         return;
       }
       try {
@@ -547,11 +542,16 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
             () => handleControl(connectionId, text),
           );
     controlQueues.set(connectionId, next);
-    void next.finally(() => {
-      if (controlQueues.get(connectionId) === next) {
-        controlQueues.delete(connectionId);
-      }
-    });
+    void next
+      .then(
+        () => undefined,
+        () => undefined,
+      )
+      .finally(() => {
+        if (controlQueues.get(connectionId) === next) {
+          controlQueues.delete(connectionId);
+        }
+      });
   };
 
   const flushPoll = (connectionId: string, origin: string | undefined): void => {
@@ -589,7 +589,7 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
       clearTimeout(state.disconnectTimer);
     }
     state.disconnectTimer = setTimeout(() => {
-      void dropConnection(connectionId);
+      dropConnectionInBackground(connectionId);
     }, timers.disconnectLimitMs);
   };
 
@@ -644,7 +644,7 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
       return false;
     }
     close();
-    void dropConnection(connectionId);
+    dropConnectionInBackground(connectionId);
     return true;
   };
 
@@ -667,12 +667,12 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
           silenceTimer = undefined;
         }
       };
-      const touch = (): void => {
+      const resetSilenceTimer = (): void => {
         if (silenceTimer !== undefined) {
           clearTimeout(silenceTimer);
         }
         silenceTimer = setTimeout(() => {
-          void dropConnection(id);
+          dropConnectionInBackground(id);
           websocket.close();
         }, timers.disconnectLimitMs);
       };
@@ -695,11 +695,11 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
         close: () => {
           websocket.close();
         },
-        touch,
+        resetSilenceTimer,
         stopWatching,
       };
       connections.set(id, connection);
-      touch();
+      resetSilenceTimer();
       pingTimer = setInterval(() => {
         connection.sendControl({ type: 'ping' });
       }, timers.pingIntervalMs);
@@ -710,6 +710,7 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
       outbound: [],
       outboundSeq: 0,
       lastClientSeq: 0,
+      lastClientPollSeq: 0,
       lastClientAck: 0,
       unacked: undefined,
       held: undefined,
@@ -728,9 +729,9 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
         queuePolling(id, encodeAppMessage(copyBytes(bytes)));
       },
       close: () => {
-        void dropConnection(id);
+        dropConnectionInBackground(id);
       },
-      touch: () => {
+      resetSilenceTimer: () => {
         if (state.held !== undefined) {
           disarmPollingDisconnect(id);
           return;
@@ -823,7 +824,11 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
     if (suffix === '/close') {
       await readBody(req);
       writeEmpty(res, 204, corsOrigin);
-      await dropConnection(auth.connection.id);
+      try {
+        await dropConnection(auth.connection.id);
+      } catch {
+        // Host observes the store failure on the next send, broadcast, or stop.
+      }
       return;
     }
 
@@ -840,21 +845,33 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
       }
       if (batch.seq === auth.state.lastClientSeq + 1) {
         auth.state.lastClientSeq = batch.seq;
-        for (const message of batch.messages) {
-          if (message.kind === controlKind) {
-            await handleControl(auth.connection.id, new TextDecoder().decode(message.bytes));
-          } else if (message.kind === appKind) {
-            if (message.bytes.byteLength > limits.messageBytes) {
-              writeEmpty(res, 400, corsOrigin);
+        try {
+          await forEachBatchMessage(batch.messages, {
+            control: async (text) => {
+              await handleControl(auth.connection.id, text);
+            },
+            app: (bytes) => {
+              if (bytes.byteLength > limits.messageBytes) {
+                throw new MessageTooLargeError({ byteLength: bytes.byteLength, limit: limits.messageBytes });
+              }
+              publish(pubsub, {
+                _tag: 'MessageReceived',
+                connectionId: auth.connection.id,
+                bytes: copyBytes(bytes),
+              });
+            },
+          });
+        } catch (error) {
+          if (error instanceof MessageTooLargeError) {
+            writeEmpty(res, 400, corsOrigin);
+            try {
               await dropConnection(auth.connection.id);
-              return;
+            } catch {
+              // Host observes the store failure on the next send, broadcast, or stop.
             }
-            publish(pubsub, {
-              _tag: 'MessageReceived',
-              connectionId: auth.connection.id,
-              bytes: copyBytes(message.bytes),
-            });
+            return;
           }
+          throw error;
         }
       }
       writeJson(res, 200, { ack: auth.state.lastClientSeq }, corsOrigin);
@@ -867,7 +884,14 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
     if (suffix === '/poll') {
       const body = await readBody(req);
       const batch = decodeBatch(body);
-      if (batch !== undefined && batch.ack >= (auth.state.unacked?.seq ?? 0) && batch.ack > 0) {
+      if (batch === undefined) {
+        writeEmpty(res, 400, corsOrigin);
+        return;
+      }
+      if (batch.seq === auth.state.lastClientPollSeq + 1) {
+        auth.state.lastClientPollSeq = batch.seq;
+      }
+      if (batch.ack >= (auth.state.unacked?.seq ?? 0) && batch.ack > 0) {
         if (auth.state.unacked !== undefined && batch.ack >= auth.state.unacked.seq) {
           auth.state.unacked = undefined;
           auth.state.lastClientAck = batch.ack;
@@ -959,12 +983,12 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
           if (!connections.has(connection.id)) {
             return;
           }
-          connection.touch();
+          connection.resetSilenceTimer();
           if (isBinary) {
             const bytes = rawBytes(data);
             if (bytes.byteLength > limits.messageBytes) {
               websocket.close();
-              void dropConnection(connection.id);
+              dropConnectionInBackground(connection.id);
               return;
             }
             publish(pubsub, { _tag: 'MessageReceived', connectionId: connection.id, bytes });
@@ -975,10 +999,10 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
         });
         websocket.on('error', () => {
           websocket.close();
-          void dropConnection(connection.id);
+          dropConnectionInBackground(connection.id);
         });
         websocket.on('close', () => {
-          void dropConnection(connection.id);
+          dropConnectionInBackground(connection.id);
         });
       })();
     });
@@ -1010,6 +1034,7 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
             return;
           }
           started = true;
+          adapterFailure = undefined;
           websocketServer = new WebSocketServer({ noServer: true, maxPayload: limits.messageBytes });
           previousRequestListeners = options.httpServer.listeners('request') as Array<RequestListener>;
           previousUpgradeListeners = options.httpServer.listeners('upgrade') as Array<UpgradeListener>;
@@ -1054,9 +1079,14 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
           unsubscribeBus = undefined;
           for (const connectionId of [...connections.keys()]) {
             const connection = connections.get(connectionId);
-            await dropConnection(connectionId);
+            try {
+              await dropConnection(connectionId);
+            } catch {
+              // Continue closing remaining Connections, then surface the store failure.
+            }
             connection?.close();
           }
+          throwIfAdapterFailed();
           await runAdapter(store.releaseLease(processId));
           websocketServer?.close();
           websocketServer = undefined;
@@ -1068,6 +1098,7 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
     send: (connectionId, bytes) =>
       Effect.tryPromise({
         try: async () => {
+          throwIfAdapterFailed();
           if (bytes.byteLength > limits.messageBytes) {
             throw new MessageTooLargeError({ byteLength: bytes.byteLength, limit: limits.messageBytes });
           }
@@ -1104,6 +1135,7 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
     broadcast: (roomId, bytes) =>
       Effect.tryPromise({
         try: async () => {
+          throwIfAdapterFailed();
           if (bytes.byteLength > limits.messageBytes) {
             throw new MessageTooLargeError({ byteLength: bytes.byteLength, limit: limits.messageBytes });
           }

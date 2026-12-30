@@ -1,5 +1,5 @@
 import type { Server } from 'node:http';
-import { Effect } from 'effect';
+import { Effect, Stream } from 'effect';
 import type { Browser, Page } from 'playwright';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
@@ -45,7 +45,11 @@ describe('Rooms across several server processes', () => {
 
   afterEach(async () => {
     await Promise.all(pages.splice(0).map((page) => page.close()));
-    await Promise.all(networkingServers.splice(0).map((networking) => Effect.runPromise(networking.stop())));
+    await Promise.all(
+      networkingServers.splice(0).map(async (networking) => {
+        await Effect.runPromise(Effect.exit(networking.stop()));
+      }),
+    );
     await Promise.all(servers.splice(0).map((server) => closeServer(server)));
   });
 
@@ -307,5 +311,49 @@ describe('Rooms across several server processes', () => {
     expect(busError.adapter).toBe('bus');
 
     await harnessClose(remote.page);
+  });
+
+  it('surfaces a store failure on join as AdapterError instead of JoinRefusedError', async () => {
+    const inner = createMemoryStore();
+    const store: NetworkingStore = {
+      ...inner,
+      joinRoom: () => Effect.fail(new AdapterError({ adapter: 'store', reason: 'unavailable' })),
+    };
+    const { origin, networking } = await startProcess({ store, bus: createMemoryBus() });
+    const client = await openClient(origin);
+
+    expect(await harnessJoin(client.page, 'game-1')).not.toEqual({ ok: false, tag: 'JoinRefusedError' });
+    const error = await Effect.runPromise(Effect.flip(networking.send(client.connectionId, new Uint8Array([1]))));
+    expect(error).toBeInstanceOf(AdapterError);
+    expect(error.adapter).toBe('store');
+
+    await harnessClose(client.page);
+    const stopError = await Effect.runPromise(Effect.flip(networking.stop()));
+    expect(stopError).toBeInstanceOf(AdapterError);
+    expect(stopError.adapter).toBe('store');
+  });
+
+  it('surfaces a store failure on close as AdapterError', async () => {
+    const inner = createMemoryStore();
+    const store: NetworkingStore = {
+      ...inner,
+      leaveAllRooms: () => Effect.fail(new AdapterError({ adapter: 'store', reason: 'unavailable' })),
+    };
+    const { origin, networking } = await startProcess({ store, bus: createMemoryBus() });
+    const client = await openClient(origin);
+    expect(await harnessJoin(client.page, 'game-1')).toEqual({ ok: true });
+    await waitForRoster(client.page, 'game-1', [client.connectionId]);
+
+    const closed = Effect.runPromise(
+      networking.events.pipe(
+        Stream.filter((event) => event._tag === 'ConnectionClosed' && event.connectionId === client.connectionId),
+        Stream.runHead,
+      ),
+    );
+    await harnessClose(client.page);
+    await closed;
+    const error = await Effect.runPromise(Effect.flip(networking.stop()));
+    expect(error).toBeInstanceOf(AdapterError);
+    expect(error.adapter).toBe('store');
   });
 });
