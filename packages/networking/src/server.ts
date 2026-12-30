@@ -205,6 +205,15 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
   let previousUpgradeListeners: Array<UpgradeListener> = [];
   let websocketServer: WebSocketServer | undefined;
 
+  const shareRoom = (left: string, right: string): boolean => {
+    for (const roomId of rooms.roomsOf(left)) {
+      if (rooms.members(roomId).includes(right)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   const notifyRoom = (
     roomId: string,
     except: string | undefined,
@@ -291,6 +300,24 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
       }
       previous.close();
       dropConnection(message.connectionId);
+      return;
+    }
+    if (message.type === 'signal') {
+      const targetId = message.to;
+      if (targetId === undefined || targetId === connectionId) {
+        return;
+      }
+      if (!shareRoom(connectionId, targetId)) {
+        return;
+      }
+      connections.get(targetId)?.sendControl({
+        type: 'signal',
+        from: connectionId,
+        attempt: message.attempt,
+        kind: message.kind,
+        sdp: message.sdp,
+        candidate: message.candidate,
+      });
     }
   };
 

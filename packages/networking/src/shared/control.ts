@@ -51,6 +51,25 @@ export type PongControl = {
   readonly type: 'pong';
 };
 
+export type SignalKind = 'offer' | 'answer' | 'candidate';
+
+export type IceCandidateInit = {
+  readonly candidate?: string;
+  readonly sdpMid?: string | null;
+  readonly sdpMLineIndex?: number | null;
+  readonly usernameFragment?: string | null;
+};
+
+export type SignalControl = {
+  readonly type: 'signal';
+  readonly to?: string;
+  readonly from?: string;
+  readonly attempt: number;
+  readonly kind: SignalKind;
+  readonly sdp?: string;
+  readonly candidate?: IceCandidateInit | null;
+};
+
 export type ControlMessage =
   | ConnectedControl
   | JoinControl
@@ -61,7 +80,8 @@ export type ControlMessage =
   | JoinRefusedControl
   | DropPreviousControl
   | PingControl
-  | PongControl;
+  | PongControl
+  | SignalControl;
 
 type ControlFields = {
   readonly type?: unknown;
@@ -69,6 +89,12 @@ type ControlFields = {
   readonly secret?: unknown;
   readonly roomId?: unknown;
   readonly connectionIds?: unknown;
+  readonly to?: unknown;
+  readonly from?: unknown;
+  readonly attempt?: unknown;
+  readonly kind?: unknown;
+  readonly sdp?: unknown;
+  readonly candidate?: unknown;
 };
 
 function isRecord(value: unknown): value is ControlFields {
@@ -77,6 +103,64 @@ function isRecord(value: unknown): value is ControlFields {
 
 function nonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value !== '';
+}
+
+function isSignalKind(value: unknown): value is SignalKind {
+  return value === 'offer' || value === 'answer' || value === 'candidate';
+}
+
+type CandidateFields = {
+  readonly candidate?: unknown;
+  readonly sdpMid?: unknown;
+  readonly sdpMLineIndex?: unknown;
+  readonly usernameFragment?: unknown;
+};
+
+function isCandidateFields(value: unknown): value is CandidateFields {
+  return typeof value === 'object' && value !== null;
+}
+
+function parseCandidate(value: unknown): IceCandidateInit | null | undefined {
+  if (value === null) {
+    return null;
+  }
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!isCandidateFields(value)) {
+    return undefined;
+  }
+  const candidate: {
+    candidate?: string;
+    sdpMid?: string | null;
+    sdpMLineIndex?: number | null;
+    usernameFragment?: string | null;
+  } = {};
+  if ('candidate' in value) {
+    if (typeof value.candidate !== 'string') {
+      return undefined;
+    }
+    candidate.candidate = value.candidate;
+  }
+  if ('sdpMid' in value) {
+    if (value.sdpMid !== null && typeof value.sdpMid !== 'string') {
+      return undefined;
+    }
+    candidate.sdpMid = value.sdpMid;
+  }
+  if ('sdpMLineIndex' in value) {
+    if (value.sdpMLineIndex !== null && typeof value.sdpMLineIndex !== 'number') {
+      return undefined;
+    }
+    candidate.sdpMLineIndex = value.sdpMLineIndex;
+  }
+  if ('usernameFragment' in value) {
+    if (value.usernameFragment !== null && typeof value.usernameFragment !== 'string') {
+      return undefined;
+    }
+    candidate.usernameFragment = value.usernameFragment;
+  }
+  return candidate;
 }
 
 function stringIds(value: unknown): ReadonlyArray<string> | undefined {
@@ -136,6 +220,33 @@ export function parseControl(text: string): ControlMessage | undefined {
       return { type: 'ping' };
     case 'pong':
       return { type: 'pong' };
+    case 'signal': {
+      if (typeof parsed.attempt !== 'number' || !Number.isInteger(parsed.attempt) || parsed.attempt < 1) {
+        return undefined;
+      }
+      if (!isSignalKind(parsed.kind)) {
+        return undefined;
+      }
+      const to = parsed.to === undefined ? undefined : nonEmptyString(parsed.to) ? parsed.to : undefined;
+      const from = parsed.from === undefined ? undefined : nonEmptyString(parsed.from) ? parsed.from : undefined;
+      if (parsed.to !== undefined && to === undefined) {
+        return undefined;
+      }
+      if (parsed.from !== undefined && from === undefined) {
+        return undefined;
+      }
+      if (parsed.kind === 'offer' || parsed.kind === 'answer') {
+        if (!nonEmptyString(parsed.sdp)) {
+          return undefined;
+        }
+        return { type: 'signal', to, from, attempt: parsed.attempt, kind: parsed.kind, sdp: parsed.sdp };
+      }
+      const candidate = parseCandidate(parsed.candidate);
+      if (candidate === undefined && parsed.candidate !== undefined) {
+        return undefined;
+      }
+      return { type: 'signal', to, from, attempt: parsed.attempt, kind: 'candidate', candidate: candidate ?? null };
+    }
     default:
       return undefined;
   }

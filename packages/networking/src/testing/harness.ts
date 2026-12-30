@@ -119,21 +119,29 @@ export async function waitForHarnessEvent(
   tag: string,
   timeoutMs = 5_000,
   roomId?: string,
+  connectionId?: string,
 ): Promise<HarnessEvent> {
   await page.waitForFunction(
-    ({ expected, expectedRoomId }) => {
-      const harness = (globalThis as { harness?: { events: Array<{ _tag?: string; roomId?: string }> } }).harness;
+    ({ expected, expectedRoomId, expectedConnectionId }) => {
+      const harness = (
+        globalThis as {
+          harness?: { events: Array<{ _tag?: string; roomId?: string; connectionId?: string }> };
+        }
+      ).harness;
       return (
         harness?.events.some(
-          (event) => event._tag === expected && (expectedRoomId === undefined || event.roomId === expectedRoomId),
+          (event) =>
+            event._tag === expected &&
+            (expectedRoomId === undefined || event.roomId === expectedRoomId) &&
+            (expectedConnectionId === undefined || event.connectionId === expectedConnectionId),
         ) ?? false
       );
     },
-    { expected: tag, expectedRoomId: roomId },
+    { expected: tag, expectedRoomId: roomId, expectedConnectionId: connectionId },
     { timeout: timeoutMs },
   );
   const event = await page.evaluate(
-    ({ expected, expectedRoomId }) => {
+    ({ expected, expectedRoomId, expectedConnectionId }) => {
       const harness = (
         globalThis as {
           harness?: {
@@ -148,10 +156,13 @@ export async function waitForHarnessEvent(
         }
       ).harness;
       return harness?.events.find(
-        (item) => item._tag === expected && (expectedRoomId === undefined || item.roomId === expectedRoomId),
+        (item) =>
+          item._tag === expected &&
+          (expectedRoomId === undefined || item.roomId === expectedRoomId) &&
+          (expectedConnectionId === undefined || item.connectionId === expectedConnectionId),
       );
     },
-    { expected: tag, expectedRoomId: roomId },
+    { expected: tag, expectedRoomId: roomId, expectedConnectionId: connectionId },
   );
   if (event === undefined) {
     throw new Error(`missing harness event ${tag}`);
@@ -260,6 +271,24 @@ export async function harnessSend(page: Page, bytes: ReadonlyArray<number>): Pro
   );
 }
 
+export async function harnessSendToPeer(
+  page: Page,
+  connectionId: string,
+  bytes: ReadonlyArray<number>,
+): Promise<{ ok: boolean; tag?: string }> {
+  return page.evaluate(
+    ({ peerId, payload }) =>
+      (
+        globalThis as unknown as {
+          harness: {
+            sendToPeer: (connectionId: string, bytes: ReadonlyArray<number>) => Promise<{ ok: boolean; tag?: string }>;
+          };
+        }
+      ).harness.sendToPeer(peerId, payload),
+    { peerId: connectionId, payload: bytes },
+  );
+}
+
 export async function harnessClose(page: Page): Promise<void> {
   await page.evaluate(() =>
     (
@@ -275,11 +304,12 @@ export type HarnessClientOptions = {
   readonly sendCookies?: boolean;
   readonly timeoutMs?: number;
   readonly timers?: Record<string, number>;
+  readonly iceServers?: ReadonlyArray<RTCIceServer>;
 };
 
 export async function createAndConnect(page: Page, url: string, extra: HarnessClientOptions = {}): Promise<string> {
   await page.evaluate(
-    ({ origin, path, sendCookies, timers }) => {
+    ({ origin, path, sendCookies, timers, iceServers }) => {
       (
         globalThis as unknown as {
           harness: {
@@ -288,12 +318,19 @@ export async function createAndConnect(page: Page, url: string, extra: HarnessCl
               path?: string;
               sendCookies?: boolean;
               timers?: Record<string, number>;
+              iceServers?: ReadonlyArray<RTCIceServer>;
             }) => void;
           };
         }
-      ).harness.create({ url: origin, path, sendCookies, timers });
+      ).harness.create({ url: origin, path, sendCookies, timers, iceServers });
     },
-    { origin: url, path: extra.path, sendCookies: extra.sendCookies, timers: extra.timers },
+    {
+      origin: url,
+      path: extra.path,
+      sendCookies: extra.sendCookies,
+      timers: extra.timers,
+      iceServers: extra.iceServers ?? [],
+    },
   );
   const connected = page.evaluate(() =>
     (
