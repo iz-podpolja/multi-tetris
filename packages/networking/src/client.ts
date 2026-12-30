@@ -10,6 +10,7 @@ import {
 } from './shared/batch';
 import { copyBytes, encodeControl, parseControl } from './shared/control';
 import { normalizePath } from './shared/path';
+import { resolveTimers } from './shared/timers';
 
 export class ConnectError extends Schema.TaggedError<ConnectError>()('ConnectError', {
   reason: Schema.String,
@@ -41,12 +42,28 @@ export type MessageReceived = {
   readonly bytes: Uint8Array;
 };
 
-export type NetworkingClientEvent = Connected | Disconnected | RosterChanged | MessageReceived;
+export type RoomRejoinRefused = {
+  readonly _tag: 'RoomRejoinRefused';
+  readonly roomId: string;
+};
+
+export type NetworkingClientEvent = Connected | Disconnected | RosterChanged | MessageReceived | RoomRejoinRefused;
+
+export type NetworkingTimers = {
+  readonly pingIntervalMs?: number;
+  readonly disconnectLimitMs?: number;
+  readonly pollHoldMs?: number;
+  readonly websocketWaitMs?: number;
+  readonly reconnectInitialMaxMs?: number;
+  readonly reconnectMaxDelayMs?: number;
+  readonly reconnectStableMs?: number;
+};
 
 export type NetworkingClientOptions = {
   readonly url: string;
   readonly path?: string;
   readonly sendCookies?: boolean;
+  readonly timers?: NetworkingTimers;
 };
 
 export type NetworkingClient = {
@@ -69,7 +86,6 @@ type Transport = {
   close: () => void;
 };
 
-const websocketWaitMs = 5_000;
 const connectionIdHeader = 'x-networking-connection-id';
 const connectionSecretHeader = 'x-networking-connection-secret';
 
@@ -117,13 +133,24 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
   const path = normalizePath(options.path);
   const wsUrl = websocketUrl(options.url, path);
   const credentials: RequestCredentials = options.sendCookies === true ? 'include' : 'omit';
+  const timers = resolveTimers(options.timers);
   const pubsub = Effect.runSync(PubSub.unbounded<NetworkingClientEvent>());
 
   let closed = false;
+  let everConnected = false;
+  let reconnecting = false;
   let connectionId: string | undefined;
   let secret: string | undefined;
+  let previousConnectionId: string | undefined;
+  let previousSecret: string | undefined;
   let transport: Transport | undefined;
+  let reconnectBackoffMs = timers.reconnectInitialMaxMs;
+  let reconnectDelayRandom = true;
+  let connectedAt = 0;
+  let stableTimer: ReturnType<typeof setTimeout> | undefined;
   const rooms = new Map<string, Set<string>>();
+  const desiredRooms = new Set<string>();
+  const rejoiningRooms = new Set<string>();
   const pendingJoins = new Map<string, Array<PendingJoin>>();
 
   const emitRoster = (roomId: string): void => {
@@ -154,6 +181,7 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
     secret = undefined;
     transport = undefined;
     rooms.clear();
+    rejoiningRooms.clear();
     failPendingJoins(new NotConnectedError());
   };
 
@@ -168,6 +196,8 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
       case 'roster': {
         rooms.set(message.roomId, new Set(message.connectionIds));
         emitRoster(message.roomId);
+        desiredRooms.add(message.roomId);
+        rejoiningRooms.delete(message.roomId);
         settleJoins(message.roomId, 'ok');
         return undefined;
       }
@@ -187,7 +217,16 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
         return undefined;
       }
       case 'joinRefused':
+        if (rejoiningRooms.has(message.roomId)) {
+          rejoiningRooms.delete(message.roomId);
+          desiredRooms.delete(message.roomId);
+          publish(pubsub, { _tag: 'RoomRejoinRefused', roomId: message.roomId });
+          return undefined;
+        }
         settleJoins(message.roomId, new JoinRefusedError({ roomId: message.roomId }));
+        return undefined;
+      case 'ping':
+        transport?.sendControl(encodeControl({ type: 'pong' }));
         return undefined;
       default:
         return undefined;
@@ -209,6 +248,7 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
     new Promise((resolve, reject) => {
       let settled = false;
       let socket: WebSocket;
+      let silenceTimer: ReturnType<typeof setTimeout> | undefined;
       try {
         socket = new WebSocket(wsUrl);
       } catch {
@@ -216,6 +256,20 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
         return;
       }
       socket.binaryType = 'arraybuffer';
+
+      const clearSilence = (): void => {
+        if (silenceTimer !== undefined) {
+          clearTimeout(silenceTimer);
+          silenceTimer = undefined;
+        }
+      };
+
+      const touch = (): void => {
+        clearSilence();
+        silenceTimer = setTimeout(() => {
+          socket.close();
+        }, timers.disconnectLimitMs);
+      };
 
       const finish = (error?: Error): void => {
         if (settled) {
@@ -231,22 +285,25 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
 
       const timer = setTimeout(() => {
         finish(new Error('timeout'));
-      }, websocketWaitMs);
+      }, timers.websocketWaitMs);
 
       socket.addEventListener('error', () => {
         finish(new Error('failed'));
       });
       socket.addEventListener('close', () => {
+        clearSilence();
         if (!settled) {
           finish(new Error('failed'));
           return;
         }
         if (connectionId !== undefined && transport !== undefined) {
-          dropLocal();
-          publish(pubsub, { _tag: 'Disconnected' });
+          loseConnection();
         }
       });
       socket.addEventListener('message', (event) => {
+        if (settled) {
+          touch();
+        }
         if (typeof event.data === 'string') {
           const opened = handleControl(event.data);
           if (opened !== undefined && !settled) {
@@ -266,6 +323,7 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
               },
             };
             transport = nextTransport;
+            touch();
             resolve(nextTransport);
           }
           return;
@@ -290,12 +348,17 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
     if (!opened.ok) {
       throw new Error('failed');
     }
-    const body = (await opened.json()) as { connectionId?: unknown; secret?: unknown };
+    const body = (await opened.json()) as { connectionId?: unknown; secret?: unknown; pollHoldMs?: unknown };
     if (typeof body.connectionId !== 'string' || body.connectionId === '' || typeof body.secret !== 'string') {
       throw new Error('failed');
     }
     connectionId = body.connectionId;
     secret = body.secret;
+    const pollHoldMs =
+      typeof body.pollHoldMs === 'number' && Number.isFinite(body.pollHoldMs) && body.pollHoldMs >= 0
+        ? body.pollHoldMs
+        : timers.pollHoldMs;
+    const silenceLimitMs = pollHoldMs + timers.disconnectLimitMs;
 
     let stopped = false;
     let nextSeq = 1;
@@ -304,13 +367,30 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
     const pending: Array<BatchMessage> = [];
     let unacked: { seq: number; messages: Array<BatchMessage> } | undefined;
 
-    const post = async (suffix: string, payload: Uint8Array): Promise<Response> => {
-      return fetch(httpUrl(options.url, path, suffix), {
-        method: 'POST',
-        credentials,
-        headers: pollingHeaders(),
-        body: copyBytes(payload),
-      });
+    const post = async (suffix: string, payload: Uint8Array, timeoutMs?: number): Promise<Response> => {
+      if (timeoutMs === undefined) {
+        return fetch(httpUrl(options.url, path, suffix), {
+          method: 'POST',
+          credentials,
+          headers: pollingHeaders(),
+          body: copyBytes(payload),
+        });
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => {
+        controller.abort();
+      }, timeoutMs);
+      try {
+        return await fetch(httpUrl(options.url, path, suffix), {
+          method: 'POST',
+          credentials,
+          headers: pollingHeaders(),
+          body: copyBytes(payload),
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
     };
 
     const deliver = (messages: ReadonlyArray<BatchMessage>): void => {
@@ -325,8 +405,13 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
 
     const pollLoop = async (): Promise<void> => {
       while (!stopped && !closed) {
+        const started = Date.now();
         try {
-          const response = await post('/poll', encodeBatch({ seq: 0, ack: lastServerSeq, messages: [] }));
+          const response = await post(
+            '/poll',
+            encodeBatch({ seq: 0, ack: lastServerSeq, messages: [] }),
+            silenceLimitMs,
+          );
           if (stopped || closed) {
             return;
           }
@@ -348,6 +433,9 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
           }
         } catch {
           if (stopped || closed) {
+            return;
+          }
+          if (Date.now() - started >= silenceLimitMs) {
             return;
           }
           await sleep(50);
@@ -391,7 +479,14 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
       sending = sending.then(flushSend, flushSend);
     };
 
-    void pollLoop();
+    const watchPolling = async (): Promise<void> => {
+      await pollLoop();
+      if (!stopped && !closed && connectionId !== undefined && transport !== undefined) {
+        loseConnection();
+      }
+    };
+
+    void watchPolling();
 
     return {
       sendControl: (text) => {
@@ -411,6 +506,120 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
     };
   };
 
+  const openTransport = async (): Promise<void> => {
+    try {
+      await connectWebSocket();
+    } catch {
+      if (closed) {
+        throw new ConnectError({ reason: 'closed' });
+      }
+      transport = await connectPolling();
+    }
+    if (connectionId === undefined) {
+      throw new ConnectError({ reason: 'failed' });
+    }
+  };
+
+  const clearStableTimer = (): void => {
+    if (stableTimer !== undefined) {
+      clearTimeout(stableTimer);
+      stableTimer = undefined;
+    }
+  };
+
+  const markConnected = (): void => {
+    connectedAt = Date.now();
+    clearStableTimer();
+    stableTimer = setTimeout(() => {
+      reconnectBackoffMs = timers.reconnectInitialMaxMs;
+      reconnectDelayRandom = true;
+    }, timers.reconnectStableMs);
+  };
+
+  const nextReconnectDelayMs = (): number => {
+    if (reconnectDelayRandom) {
+      reconnectDelayRandom = false;
+      return Math.floor(Math.random() * (timers.reconnectInitialMaxMs + 1));
+    }
+    reconnectBackoffMs = Math.min(reconnectBackoffMs * 2, timers.reconnectMaxDelayMs);
+    return reconnectBackoffMs;
+  };
+
+  const reconnectLoop = async (): Promise<void> => {
+    if (reconnecting) {
+      return;
+    }
+    reconnecting = true;
+    try {
+      while (!closed) {
+        await sleep(nextReconnectDelayMs());
+        if (closed) {
+          return;
+        }
+        try {
+          await openTransport();
+          if (closed || connectionId === undefined) {
+            transport?.close();
+            dropLocal();
+            return;
+          }
+          markConnected();
+          publish(pubsub, { _tag: 'Connected', connectionId });
+          rejoinRooms();
+          dropPreviousConnection();
+          return;
+        } catch {
+          dropLocal();
+        }
+      }
+    } finally {
+      reconnecting = false;
+    }
+  };
+
+  const rejoinRooms = (): void => {
+    const current = transport;
+    if (current === undefined) {
+      return;
+    }
+    rejoiningRooms.clear();
+    for (const roomId of desiredRooms) {
+      rejoiningRooms.add(roomId);
+      current.sendControl(encodeControl({ type: 'join', roomId }));
+    }
+  };
+
+  const dropPreviousConnection = (): void => {
+    const current = transport;
+    if (current === undefined || previousConnectionId === undefined || previousSecret === undefined) {
+      return;
+    }
+    current.sendControl(
+      encodeControl({ type: 'dropPrevious', connectionId: previousConnectionId, secret: previousSecret }),
+    );
+    previousConnectionId = undefined;
+    previousSecret = undefined;
+  };
+
+  const loseConnection = (): void => {
+    if (closed || connectionId === undefined) {
+      return;
+    }
+    const stayedUp = connectedAt !== 0 && Date.now() - connectedAt >= timers.reconnectStableMs;
+    clearStableTimer();
+    if (stayedUp) {
+      reconnectBackoffMs = timers.reconnectInitialMaxMs;
+      reconnectDelayRandom = true;
+    }
+    previousConnectionId = connectionId;
+    previousSecret = secret;
+    dropLocal();
+    publish(pubsub, { _tag: 'Disconnected' });
+    if (everConnected) {
+      void reconnectLoop();
+    }
+  };
+
   return {
     events: Stream.fromPubSub(pubsub),
     connect: () =>
@@ -422,17 +631,12 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
           if (transport !== undefined && connectionId !== undefined) {
             return;
           }
-          try {
-            await connectWebSocket();
-          } catch {
-            if (closed) {
-              throw new ConnectError({ reason: 'closed' });
-            }
-            transport = await connectPolling();
-          }
+          await openTransport();
+          everConnected = true;
           if (connectionId === undefined) {
             throw new ConnectError({ reason: 'failed' });
           }
+          markConnected();
           publish(pubsub, { _tag: 'Connected', connectionId });
         },
         catch: (error) => (error instanceof ConnectError ? error : new ConnectError({ reason: 'failed' })),
@@ -440,6 +644,7 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
     close: () =>
       Effect.sync(() => {
         closed = true;
+        clearStableTimer();
         const hadConnection = connectionId !== undefined;
         const current = transport;
         dropLocal();
@@ -475,6 +680,8 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
         }
         current.sendControl(encodeControl({ type: 'leave', roomId }));
         rooms.delete(roomId);
+        desiredRooms.delete(roomId);
+        rejoiningRooms.delete(roomId);
         return Effect.void;
       }),
     send: (bytes) =>

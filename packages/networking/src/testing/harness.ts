@@ -270,20 +270,30 @@ export async function harnessClose(page: Page): Promise<void> {
   );
 }
 
-export async function createAndConnect(
-  page: Page,
-  url: string,
-  extra: { readonly path?: string; readonly sendCookies?: boolean; readonly timeoutMs?: number } = {},
-): Promise<string> {
+export type HarnessClientOptions = {
+  readonly path?: string;
+  readonly sendCookies?: boolean;
+  readonly timeoutMs?: number;
+  readonly timers?: Record<string, number>;
+};
+
+export async function createAndConnect(page: Page, url: string, extra: HarnessClientOptions = {}): Promise<string> {
   await page.evaluate(
-    ({ origin, path, sendCookies }) => {
+    ({ origin, path, sendCookies, timers }) => {
       (
         globalThis as unknown as {
-          harness: { create: (options: { url: string; path?: string; sendCookies?: boolean }) => void };
+          harness: {
+            create: (options: {
+              url: string;
+              path?: string;
+              sendCookies?: boolean;
+              timers?: Record<string, number>;
+            }) => void;
+          };
         }
-      ).harness.create({ url: origin, path, sendCookies });
+      ).harness.create({ url: origin, path, sendCookies, timers });
     },
-    { origin: url, path: extra.path, sendCookies: extra.sendCookies },
+    { origin: url, path: extra.path, sendCookies: extra.sendCookies, timers: extra.timers },
   );
   const connected = page.evaluate(() =>
     (
