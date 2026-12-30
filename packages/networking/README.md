@@ -13,20 +13,20 @@ Moves opaque bytes between browsers and a Node server, and directly between brow
 
 `networking` is a standalone transport package. It may use npm dependencies such as `effect`. It must not import `protocol`, `game-logic`, `database` or app code.
 
-| `networking` owns | The caller owns |
-| --- | --- |
-| Opening, monitoring and reopening links | What the bytes mean, and how they are encoded and validated |
-| Room membership and roster | Which Rooms exist, and who may join them |
-| Unicast and Room broadcast | When to send, and to whom |
-| WebRTC signalling and the mesh | Recovering state that was lost in transit |
+| `networking` owns                                 | The caller owns                                                  |
+| ------------------------------------------------- | ---------------------------------------------------------------- |
+| Opening, monitoring and reopening links           | What the bytes mean, and how they are encoded and validated      |
+| Room membership and roster                        | Which Rooms exist, and who may join them                         |
+| Unicast and Room broadcast                        | When to send, and to whom                                        |
+| WebRTC signalling and the mesh                    | Recovering state that was lost in transit                        |
 | Store and bus interfaces, with in-memory defaults | Real store and bus implementations, TURN servers, sticky routing |
 
 The package has two entry points, built separately:
 
-| Import | Runs in | Factory |
-| --- | --- | --- |
+| Import              | Runs in | Factory                  |
+| ------------------- | ------- | ------------------------ |
 | `networking/client` | Browser | `createNetworkingClient` |
-| `networking/server` | Node | `createNetworkingServer` |
+| `networking/server` | Node    | `createNetworkingServer` |
 
 ## Terms
 
@@ -52,12 +52,12 @@ flowchart LR
   Server --> Bus
 ```
 
-| | Client-server | P2P |
-| --- | --- | --- |
-| Carries | JSON control and binary app payloads | Binary app payloads only |
-| Lost messages | Not lost while the Connection lives | Can be lost, never retransmitted |
-| Order | Kept within one Connection | Not guaranteed |
-| Use for | State that must converge | Frequent updates that the next one replaces |
+|               | Client-server                        | P2P                                         |
+| ------------- | ------------------------------------ | ------------------------------------------- |
+| Carries       | JSON control and binary app payloads | Binary app payloads only                    |
+| Lost messages | Not lost while the Connection lives  | Can be lost, never retransmitted            |
+| Order         | Kept within one Connection           | Not guaranteed                              |
+| Use for       | State that must converge             | Frequent updates that the next one replaces |
 
 ## Client-server
 
@@ -85,10 +85,10 @@ Two consequences for the implementation:
 
 Every client-server message is one of two kinds, and the receiver can tell which without looking inside an app payload.
 
-| Kind | Encoding | Contents |
-| --- | --- | --- |
-| Control | JSON | Room join and leave, roster, signalling, fallback, and ping on WebSocket |
-| App | Binary | The caller's bytes, unchanged |
+| Kind    | Encoding | Contents                                                                 |
+| ------- | -------- | ------------------------------------------------------------------------ |
+| Control | JSON     | Room join and leave, roster, signalling, fallback, and ping on WebSocket |
+| App     | Binary   | The caller's bytes, unchanged                                            |
 
 Control frames are internal. Callers see their effects, such as a roster change, and never send or receive them directly. App payloads are never parsed, logged as text or converted to JSON.
 
@@ -120,12 +120,12 @@ Being on the roster means that the client-server link is up. It does not mean th
 
 ### Sending
 
-| From | To | Path |
-| --- | --- | --- |
-| Client | Server | The client's Connection |
-| Server | One Connection | Unicast by Connection id |
-| Server | A Room | Broadcast to every Connection in it |
-| Client | A Peer | P2P data channel |
+| From   | To             | Path                                |
+| ------ | -------------- | ----------------------------------- |
+| Client | Server         | The client's Connection             |
+| Server | One Connection | Unicast by Connection id            |
+| Server | A Room         | Broadcast to every Connection in it |
+| Client | A Peer         | P2P data channel                    |
 
 Only the host can broadcast to a Room through the server. A client that wants the server to forward something sends it to the server, and host code decides what to do.
 
@@ -202,11 +202,11 @@ Other members see the old Connection leave and a new one join. The package does 
 
 All of these can be overridden.
 
-| Timer | Default | Applies to |
-| --- | --- | --- |
-| Ping interval | 5 s | WebSocket |
-| Disconnect limit | 15 s | WebSocket: time without hearing from the other side. Long-polling: time with no poll open. |
-| Long-poll hold | 20 s | Long-polling |
+| Timer            | Default | Applies to                                                                                 |
+| ---------------- | ------- | ------------------------------------------------------------------------------------------ |
+| Ping interval    | 5 s     | WebSocket                                                                                  |
+| Disconnect limit | 15 s    | WebSocket: time without hearing from the other side. Long-polling: time with no poll open. |
+| Long-poll hold   | 20 s    | Long-polling                                                                               |
 
 **An open held poll counts as a live Connection.** For long-polling, the disconnect limit runs only while no poll is open. It starts when a poll ends and is cancelled when the next one opens. The hold can therefore be longer than the disconnect limit without dropping idle Connections, and long-polling needs no pings.
 
@@ -216,10 +216,10 @@ The cost is slower detection. If a long-polling browser vanishes without closing
 
 Each live link belongs to one process. Two host-provided adapters let processes act as one cluster. Both have in-memory defaults, which work for a single process only.
 
-| Adapter | Holds or moves | Must support |
-| --- | --- | --- |
-| Store | Cluster-wide Connection and Room membership | Adding and removing Connections, joining and leaving Rooms, listing a Room's members, finding which process holds a Connection |
-| Bus | Live unicast, broadcast and signalling between processes | Delivering a message to the processes that hold its target Connections, with app payload bytes unchanged |
+| Adapter | Holds or moves                                           | Must support                                                                                                                   |
+| ------- | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| Store   | Cluster-wide Connection and Room membership              | Adding and removing Connections, joining and leaving Rooms, listing a Room's members, finding which process holds a Connection |
+| Bus     | Live unicast, broadcast and signalling between processes | Delivering a message to the processes that hold its target Connections, with app payload bytes unchanged                       |
 
 To reach a Connection on another process, the sending process looks up the target in the store and forwards the message on the bus. The process that holds the link delivers it.
 
