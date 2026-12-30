@@ -6,6 +6,8 @@ export type NetworkingTimers = {
   readonly reconnectInitialMaxMs?: number;
   readonly reconnectMaxDelayMs?: number;
   readonly reconnectStableMs?: number;
+  readonly leaseRenewMs?: number;
+  readonly leaseExpireMs?: number;
 };
 
 export type ResolvedNetworkingTimers = {
@@ -16,6 +18,8 @@ export type ResolvedNetworkingTimers = {
   readonly reconnectInitialMaxMs: number;
   readonly reconnectMaxDelayMs: number;
   readonly reconnectStableMs: number;
+  readonly leaseRenewMs: number;
+  readonly leaseExpireMs: number;
 };
 
 export const defaultTimers: ResolvedNetworkingTimers = {
@@ -26,6 +30,8 @@ export const defaultTimers: ResolvedNetworkingTimers = {
   reconnectInitialMaxMs: 500,
   reconnectMaxDelayMs: 15_000,
   reconnectStableMs: 15_000,
+  leaseRenewMs: 5_000,
+  leaseExpireMs: 15_000,
 };
 
 function positiveMs(value: number | undefined, fallback: number): number {
@@ -41,5 +47,7 @@ export function resolveTimers(timers: NetworkingTimers | undefined): ResolvedNet
     reconnectInitialMaxMs: positiveMs(timers?.reconnectInitialMaxMs, defaultTimers.reconnectInitialMaxMs),
     reconnectMaxDelayMs: positiveMs(timers?.reconnectMaxDelayMs, defaultTimers.reconnectMaxDelayMs),
     reconnectStableMs: positiveMs(timers?.reconnectStableMs, defaultTimers.reconnectStableMs),
+    leaseRenewMs: positiveMs(timers?.leaseRenewMs, defaultTimers.leaseRenewMs),
+    leaseExpireMs: positiveMs(timers?.leaseExpireMs, defaultTimers.leaseExpireMs),
   };
 }

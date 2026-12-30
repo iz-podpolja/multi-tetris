@@ -5,7 +5,7 @@ Moves opaque bytes between browsers and a Node server, and directly between brow
 - **Client-server:** WebSocket, with automatic fallback to HTTP long-polling.
 - **P2P:** a full mesh of unreliable WebRTC data channels between browsers in the same Room, set up through the client-server link.
 
-> **Status:** this README is the contract for a later implementation. Today `createNetworkingClient` and `createNetworkingServer` are stubs that do nothing. The behavior below is settled. Method names, option names and wire field names are not, and [Not settled yet](#not-settled-yet) lists the other gaps.
+> **Status:** this README is the implemented contract. `createNetworkingClient` and `createNetworkingServer` provide the behavior below. Public names, the wire format, and the points that used to be open are recorded in [Settled contract](#settled-contract).
 
 [ADR 0004](../../docs/adr/0004-standalone-websocket-and-webrtc-networking.md) records why the design looks like this.
 
@@ -27,6 +27,66 @@ The package has two entry points, built separately:
 | ------------------- | ------- | ------------------------ |
 | `networking/client` | Browser | `createNetworkingClient` |
 | `networking/server` | Node    | `createNetworkingServer` |
+
+Public methods return an Effect. Events are a Stream of tagged objects. Failures are `Schema.TaggedError` values.
+
+### Client
+
+`createNetworkingClient` takes:
+
+| Option        | Default               | Meaning                                                             |
+| ------------- | --------------------- | ------------------------------------------------------------------- |
+| `url`         | required              | Server origin, `http(s)` or `ws(s)`                                 |
+| `path`        | `/networking`         | Path prefix; must match the server                                  |
+| `sendCookies` | `false`               | Send cookies on polling requests, for sticky-session load balancers |
+| `iceServers`  | Cloudflare STUN       | ICE servers for the mesh                                            |
+| `timers`      | see [Timers](#timers) | Overrides for connect, reconnect, ping, poll and disconnect timers  |
+| `limits`      | see [Limits](#limits) | Overrides for message and queue limits                              |
+
+| Method       | Result                                                                |
+| ------------ | --------------------------------------------------------------------- |
+| `connect`    | Opens a Connection. A failed first connect fails with `ConnectError`. |
+| `close`      | Closes the client and stops reconnects.                               |
+| `join`       | Joins a Room. Refusal fails with `JoinRefusedError`.                  |
+| `leave`      | Leaves a Room.                                                        |
+| `send`       | Sends opaque bytes to the server.                                     |
+| `sendToPeer` | Sends opaque bytes to one Peer.                                       |
+| `events`     | Stream of client events.                                              |
+
+Client events: `Connected` (includes the Connection id), `Disconnected`, `RosterChanged`, `MessageReceived`, `RoomRejoinRefused`, `PeerOpened`, `PeerLost`, `PeerMessageReceived`.
+
+Client errors: `ConnectError`, `JoinRefusedError`, `NotConnectedError`, `PeerUnavailableError`, `MessageTooLargeError`. Calling `join`, `leave`, `send` or `sendToPeer` while disconnected fails with `NotConnectedError`.
+
+### Server
+
+`createNetworkingServer` takes:
+
+| Option          | Default                       | Meaning                                                              |
+| --------------- | ----------------------------- | -------------------------------------------------------------------- |
+| `httpServer`    | required                      | Host Node HTTP server. Networking opens no port and never closes it. |
+| `authorizeJoin` | required                      | `(connectionId, roomId) => boolean`. Runs on every join and rejoin.  |
+| `path`          | `/networking`                 | Path prefix for upgrades and polling                                 |
+| `checkOrigin`   | hostname match, ports ignored | Replace the Origin check                                             |
+| `timers`        | see [Timers](#timers)         | Overrides, including store lease timers                              |
+| `limits`        | see [Limits](#limits)         | Overrides for message and queue limits                               |
+| `store`         | in-memory                     | Cluster membership and leases                                        |
+| `bus`           | in-memory                     | Live unicast, broadcast and signalling between processes             |
+
+The host must add its HTTP routes before `start`. `stop` closes networking Connections and restores the host listeners. It does not close the HTTP server.
+
+| Method      | Result                                                                            |
+| ----------- | --------------------------------------------------------------------------------- |
+| `start`     | Attaches to the host server. Store or bus failure fails with `AdapterError`.      |
+| `stop`      | Detaches networking.                                                              |
+| `send`      | Unicasts bytes to one Connection. Unknown ids fail with `UnknownConnectionError`. |
+| `broadcast` | Sends bytes to every Connection in a Room.                                        |
+| `events`    | Stream of `ConnectionOpened`, `ConnectionClosed` and `MessageReceived`.           |
+
+Server errors: `UnknownConnectionError`, `MessageTooLargeError`, `AdapterError`. `AdapterError` carries `adapter: 'store' | 'bus'` and a `reason`.
+
+`createMemoryStore` and `createMemoryBus` are exported so a host or a test can share one in-memory cluster between several server instances in the same process.
+
+A host-supplied store implements Effect methods: `addConnection`, `removeConnection`, `processOf`, `connectionsOf`, `joinRoom`, `leaveRoom`, `leaveAllRooms`, `members`, `roomsOf`, `renewLease`, `expiredProcesses` and `releaseLease`. A host-supplied bus implements `publish` and `subscribe`. Both fail with `AdapterError`.
 
 ## Terms
 
@@ -72,7 +132,7 @@ The host creates the Node HTTP server and passes it in. `networking` does not op
 
 ### WebSocket and long-polling
 
-The client tries WebSocket first. If that cannot be established, it falls back to long-polling without the caller doing anything. Both transports expose the same message API and provide the same Rooms, roster, signalling and ordering.
+The client tries WebSocket first. If that socket is not open after 5 s, it falls back to long-polling without the caller doing anything. A Connection keeps its transport for life. Each new Connection, including after a reconnect, tries WebSocket first. Both transports expose the same message API and provide the same Rooms, roster, signalling and ordering.
 
 With long-polling, the client keeps one request open to receive and sends with separate requests. The server answers the open request as soon as it has something to deliver, or after the hold time, and the client immediately opens another. The Connection counts as live for as long as a poll is open, and the disconnect limit covers only the gap between polls. See [Timers](#timers).
 
@@ -92,6 +152,20 @@ Every client-server message is one of two kinds, and the receiver can tell which
 
 Control frames are internal. Callers see their effects, such as a roster change, and never send or receive them directly. App payloads are never parsed, logged as text or converted to JSON.
 
+The default path prefix is `/networking`. The host can override it on both the client and the server.
+
+| Path                     | Role                                                                                        |
+| ------------------------ | ------------------------------------------------------------------------------------------- |
+| `GET` upgrade            | WebSocket Connection                                                                        |
+| `POST /networking`       | Open a polling Connection. The JSON body returns `connectionId`, `secret` and `pollHoldMs`. |
+| `POST /networking/poll`  | Hold a poll and receive the next batch                                                      |
+| `POST /networking/send`  | Send a batch of client messages                                                             |
+| `POST /networking/close` | Close a polling Connection                                                                  |
+
+Over WebSocket, text frames carry JSON control messages and binary frames carry app payloads. Over polling, each direction sends numbered binary batches. A batch starts with a sequence number, an acknowledgement, and a message count. Each message then has a kind (`1` control, `2` app), a length, and the bytes. Each side keeps a batch until the other confirms it.
+
+Polling requests carry `x-networking-connection-id` and `x-networking-connection-secret`. The secret is given only to that browser and never appears in a roster, event or log.
+
 ### Origin check
 
 A host callback decides whether to accept a request based on its `Origin`. It applies to WebSocket upgrades and to polling requests, before a Connection is created.
@@ -99,6 +173,8 @@ A host callback decides whether to accept a request based on its `Origin`. It ap
 By default, the hostname in `Origin` must match the hostname the request was sent to. Ports are ignored, so UIs on `localhost:3000` and `localhost:3002` can reach a server on `localhost:3001`. Provide a callback when the UI and server have different hostnames, or when a proxy rewrites `Host`.
 
 The Origin check stops other websites from connecting through a visitor's browser. It is not authentication, because a non-browser client can send any `Origin`.
+
+Requests without an `Origin` header are refused by default. Every polling request is a `POST`, because browsers send no Origin on a same-origin `GET`. Cross-origin polling responses carry CORS headers only for Origins the check accepted.
 
 ## Rooms
 
@@ -110,7 +186,7 @@ The Origin check stops other websites from connecting through a visitor's browse
 4. If the callback accepts, membership is written to the store. The new member receives the roster and existing members are told about it.
 5. The new member and the existing members start [connecting to each other](#p2p).
 
-The callback runs on every join, including the automatic rejoin after a reconnect. A Connection that was allowed before can be refused later.
+The callback runs on every join, including the automatic rejoin after a reconnect. A Connection that was allowed before can be refused later. `authorizeJoin` is required to create a server.
 
 ### Roster
 
@@ -171,7 +247,7 @@ Keep messages small. A large message is split into several network packets, and 
 
 ### ICE, STUN and TURN
 
-The caller supplies the ICE servers. The default is public STUN only.
+The caller supplies the ICE servers. Without them, the default is Cloudflare's public STUN server, `stun.cloudflare.com`.
 
 - **STUN** lets a browser discover its public address. It is enough for many networks.
 - **TURN** relays traffic when no direct path exists, for example behind some corporate firewalls or symmetric NATs. It is optional, and the deployment has to run or buy it.
@@ -187,6 +263,8 @@ A TURN server is separate from the networking server. Using one does not change 
 The client reports the loss for that Peer. Other mesh links stay up, and so does the Connection, so a partial mesh is a valid state.
 
 `networking` does not send the missing P2P payloads through the server. State must converge over client-server: the app sends anything that matters that way, and treats P2P as a faster, optional path.
+
+A failed link is retried up to 3 times, after 1, 2 and 4 s, while both Connections still share a Room. The same side always makes the offer. Attempts are numbered so that late signalling from an earlier attempt is ignored.
 
 ### When a Connection fails
 
@@ -204,6 +282,12 @@ During the overlap, one browser appears under two Connection ids. The host and o
 - The old id is a Peer that no longer responds. Its P2P link fails or closes on its own, without affecting the link to the new id.
 - `networking` does not know that the two ids are the same browser. Only the app can link them, using its own identity for the Player.
 
+The first reconnect delay is random, up to 500 ms. Later delays double up to 15 s. The delay resets once a Connection has stayed up for 15 s. Reconnect continues until the caller closes the client. A failed first connect is an error and is not retried.
+
+After a reconnect, the client asks the server to drop its old Connection at once, proven by that Connection's secret. The request can be late or lost, so callers must still tolerate an overlap.
+
+A polling client gives up on a server that stays silent for the hold plus the disconnect limit, which is 35 s by default. The server tells the client its hold time when the Connection opens.
+
 The package does not replay messages sent while the client was away or in flight when the link dropped. After a reconnect, the app should send a fresh snapshot.
 
 ### Timers
@@ -215,24 +299,43 @@ All of these can be overridden.
 | Ping interval    | 5 s     | WebSocket                                                                                  |
 | Disconnect limit | 15 s    | WebSocket: time without hearing from the other side. Long-polling: time with no poll open. |
 | Long-poll hold   | 20 s    | Long-polling                                                                               |
+| WebSocket wait   | 5 s     | Time to open WebSocket before falling back to long-polling                                 |
+| Lease renew      | 5 s     | How often a process renews its store lease                                                 |
+| Lease expire     | 15 s    | Time without renewal after which another process removes that process's Connections        |
+
+Override lease timers with `timers.leaseRenewMs` and `timers.leaseExpireMs`.
 
 **An open held poll counts as a live Connection.** For long-polling, the disconnect limit runs only while no poll is open. It starts when a poll ends and is cancelled when the next one opens. The hold can therefore be longer than the disconnect limit without dropping idle Connections, and long-polling needs no pings.
 
 The cost is slower detection. If a long-polling browser vanishes without closing its request, the server can take up to 35 s to notice with the defaults: 20 s for the hold to end, then the 15 s limit.
 
+## Limits
+
+These defaults can be overridden. A slow Connection is closed, because dropping a message would break the promise that nothing is lost while it lives.
+
+| Limit                          | Default | When exceeded                                                               |
+| ------------------------------ | ------- | --------------------------------------------------------------------------- |
+| Client-server message          | 64 KiB  | Sending fails with `MessageTooLargeError`. Receiving closes the Connection. |
+| P2P message                    | 16 KiB  | Sending fails with `MessageTooLargeError`                                   |
+| Data queued for one Connection | 1 MiB   | The Connection closes and the client reconnects                             |
+| Data queued for one Peer       | 64 KiB  | New messages to that Peer are dropped                                       |
+
 ## Running several server processes
 
 Each live link belongs to one process. Two host-provided adapters let processes act as one cluster. Both have in-memory defaults, which work for a single process only.
 
-| Adapter | Holds or moves                                           | Must support                                                                                                                   |
-| ------- | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| Store   | Cluster-wide Connection and Room membership              | Adding and removing Connections, joining and leaving Rooms, listing a Room's members, finding which process holds a Connection |
-| Bus     | Live unicast, broadcast and signalling between processes | Delivering a message to the processes that hold its target Connections, with app payload bytes unchanged                       |
+| Adapter | Holds or moves                                           | Must support                                                                                                                                                   |
+| ------- | -------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Store   | Cluster-wide Connection and Room membership              | Adding and removing Connections, joining and leaving Rooms, listing a Room's members, finding which process holds a Connection, and process leases             |
+| Bus     | Live unicast, broadcast and signalling between processes | Delivering a message to the processes that hold its target Connections, with app payload bytes unchanged, and keeping order from one process to one Connection |
 
 To reach a Connection on another process, the sending process looks up the target in the store and forwards the message on the bus. The process that holds the link delivers it.
 
 - The store holds membership only. It never holds app payloads or game state.
 - The bus carries live messages only. It is not a queue or a history.
+- The bus must keep order for messages from one process to one Connection.
+- Store adapters must support leases. Each process renews one lease every 5 s. After 15 s without renewal, another process removes that process's Connections and tells their Rooms.
+- A store or bus failure reaches the host as `AdapterError`.
 - The package ships no Redis or other real adapter. The host chooses one.
 
 **Sticky sessions are required.** A long-polling client makes many HTTP requests, and each must reach the process that holds its Connection. The load balancer must route them there. Adapters do not replace this.
@@ -271,22 +374,22 @@ A Game has at most 8 Players. With one Connection per Player, that is up to 28 l
 
 See [ADR 0003](../../docs/adr/0003-binary-game-state-dtos.md) for the DTO encoding.
 
-## Not settled yet
+## Settled contract
 
-The implementation has to decide these:
+These points are part of the implemented contract:
 
-- The public API: method, event, option and error names.
-- The HTTP path for upgrades and polling, and the wire format for control frames and polled app payloads.
-- How long to wait before giving up on WebSocket, and whether a polling client later tries WebSocket again.
-- Reconnect delay and backoff.
-- Whether a reconnecting client can tell the server to drop its old Connection at once, and how the server would verify that claim.
-- How a long-polling client notices a server that vanished without closing the open poll.
-- Whether a failed P2P link is retried while both Peers remain in the Room.
-- What happens when the host provides no join callback.
-- Whether requests without an `Origin` header are accepted by default.
-- Which public STUN server is the default.
-- Limits on message size and on data queued for a slow Connection.
-- How the store drops Connections left behind by a process that crashed.
+- Public factories stay `createNetworkingClient` and `createNetworkingServer`. Methods, events, options and errors are the names in [Client](#client) and [Server](#server).
+- The default path is `/networking`. Control is JSON. App payloads are binary. Polling uses numbered batches with a kind, a length and the bytes.
+- The client waits 5 s for WebSocket, then falls back to long-polling. A Connection keeps that transport for life. A later Connection tries WebSocket first.
+- The first reconnect delay is random, up to 500 ms, then delays double up to 15 s. The delay resets after 15 s of a stable Connection.
+- After reconnect, the client asks the server to drop the old Connection, proven by that Connection's secret.
+- A polling client treats the server as gone after the hold plus the disconnect limit.
+- A failed P2P link is retried up to 3 times, after 1, 2 and 4 s, while both Peers still share a Room.
+- `authorizeJoin` is required. There is no server without a join callback.
+- Requests without an `Origin` header are refused by default.
+- The default STUN server is `stun.cloudflare.com`.
+- Message and queue limits are the defaults in [Limits](#limits).
+- Each process renews one store lease every 5 s. After 15 s without renewal, another process removes that process's Connections and tells their Rooms.
 
 ## Out of scope
 
