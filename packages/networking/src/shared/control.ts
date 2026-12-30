@@ -1,6 +1,7 @@
 export type ConnectedControl = {
   readonly type: 'connected';
   readonly connectionId: string;
+  readonly secret: string;
 };
 
 export type JoinControl = {
@@ -48,6 +49,7 @@ export type ControlMessage =
 type ControlFields = {
   readonly type?: unknown;
   readonly connectionId?: unknown;
+  readonly secret?: unknown;
   readonly roomId?: unknown;
   readonly connectionIds?: unknown;
 };
@@ -86,7 +88,9 @@ export function parseControl(text: string): ControlMessage | undefined {
   }
   switch (parsed.type) {
     case 'connected':
-      return nonEmptyString(parsed.connectionId) ? { type: 'connected', connectionId: parsed.connectionId } : undefined;
+      return nonEmptyString(parsed.connectionId) && nonEmptyString(parsed.secret)
+        ? { type: 'connected', connectionId: parsed.connectionId, secret: parsed.secret }
+        : undefined;
     case 'join':
       return nonEmptyString(parsed.roomId) ? { type: 'join', roomId: parsed.roomId } : undefined;
     case 'leave':

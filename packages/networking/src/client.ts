@@ -1,4 +1,13 @@
 import { Effect, PubSub, Schema, Stream } from 'effect';
+import {
+  appKind,
+  type BatchMessage,
+  controlKind,
+  decodeBatch,
+  encodeAppMessage,
+  encodeBatch,
+  encodeControlMessage,
+} from './shared/batch';
 import { copyBytes, encodeControl, parseControl } from './shared/control';
 import { normalizePath } from './shared/path';
 
@@ -37,6 +46,7 @@ export type NetworkingClientEvent = Connected | Disconnected | RosterChanged | M
 export type NetworkingClientOptions = {
   readonly url: string;
   readonly path?: string;
+  readonly sendCookies?: boolean;
 };
 
 export type NetworkingClient = {
@@ -53,6 +63,16 @@ type PendingJoin = {
   readonly fail: (error: JoinRefusedError | NotConnectedError) => void;
 };
 
+type Transport = {
+  sendControl: (text: string) => void;
+  sendApp: (bytes: Uint8Array) => void;
+  close: () => void;
+};
+
+const websocketWaitMs = 5_000;
+const connectionIdHeader = 'x-networking-connection-id';
+const connectionSecretHeader = 'x-networking-connection-secret';
+
 function websocketUrl(url: string, path: string): string {
   const parsed = new URL(url);
   if (parsed.protocol === 'http:') {
@@ -66,6 +86,19 @@ function websocketUrl(url: string, path: string): string {
   return parsed.toString();
 }
 
+function httpUrl(url: string, path: string, suffix = ''): string {
+  const parsed = new URL(url);
+  if (parsed.protocol === 'ws:') {
+    parsed.protocol = 'http:';
+  } else if (parsed.protocol === 'wss:') {
+    parsed.protocol = 'https:';
+  }
+  parsed.pathname = `${path}${suffix}`;
+  parsed.search = '';
+  parsed.hash = '';
+  return parsed.toString();
+}
+
 function publish(pubsub: PubSub.PubSub<NetworkingClientEvent>, event: NetworkingClientEvent): void {
   Effect.runSync(PubSub.publish(pubsub, event));
 }
@@ -74,14 +107,22 @@ function rosterSet(ids: Iterable<string>): Array<string> {
   return [...new Set(ids)];
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
 export function createNetworkingClient(options: NetworkingClientOptions): NetworkingClient {
   const path = normalizePath(options.path);
-  const url = websocketUrl(options.url, path);
+  const wsUrl = websocketUrl(options.url, path);
+  const credentials: RequestCredentials = options.sendCookies === true ? 'include' : 'omit';
   const pubsub = Effect.runSync(PubSub.unbounded<NetworkingClientEvent>());
 
   let closed = false;
-  let socket: WebSocket | undefined;
   let connectionId: string | undefined;
+  let secret: string | undefined;
+  let transport: Transport | undefined;
   const rooms = new Map<string, Set<string>>();
   const pendingJoins = new Map<string, Array<PendingJoin>>();
 
@@ -108,32 +149,22 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
     }
   };
 
-  const closeSocket = (): void => {
-    const current = socket;
-    socket = undefined;
+  const dropLocal = (): void => {
     connectionId = undefined;
+    secret = undefined;
+    transport = undefined;
     rooms.clear();
     failPendingJoins(new NotConnectedError());
-    if (current !== undefined && current.readyState !== WebSocket.CLOSED && current.readyState !== WebSocket.CLOSING) {
-      current.close();
-    }
   };
 
-  const requireSocket = (): WebSocket | undefined => {
-    if (closed || socket === undefined || connectionId === undefined || socket.readyState !== WebSocket.OPEN) {
-      return undefined;
-    }
-    return socket;
-  };
-
-  const handleControl = (text: string): string | undefined => {
+  const handleControl = (text: string): { readonly connectionId: string; readonly secret: string } | undefined => {
     const message = parseControl(text);
     if (message === undefined) {
       return undefined;
     }
     switch (message.type) {
       case 'connected':
-        return message.connectionId;
+        return { connectionId: message.connectionId, secret: message.secret };
       case 'roster': {
         rooms.set(message.roomId, new Set(message.connectionIds));
         emitRoster(message.roomId);
@@ -163,84 +194,263 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
     }
   };
 
+  const handleApp = (bytes: Uint8Array): void => {
+    publish(pubsub, { _tag: 'MessageReceived', bytes: copyBytes(bytes) });
+  };
+
+  const requireTransport = (): Transport | undefined => {
+    if (closed || transport === undefined || connectionId === undefined) {
+      return undefined;
+    }
+    return transport;
+  };
+
+  const connectWebSocket = (): Promise<Transport> =>
+    new Promise((resolve, reject) => {
+      let settled = false;
+      let socket: WebSocket;
+      try {
+        socket = new WebSocket(wsUrl);
+      } catch {
+        reject(new Error('failed'));
+        return;
+      }
+      socket.binaryType = 'arraybuffer';
+
+      const finish = (error?: Error): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        if (error !== undefined) {
+          socket.close();
+          reject(error);
+        }
+      };
+
+      const timer = setTimeout(() => {
+        finish(new Error('timeout'));
+      }, websocketWaitMs);
+
+      socket.addEventListener('error', () => {
+        finish(new Error('failed'));
+      });
+      socket.addEventListener('close', () => {
+        if (!settled) {
+          finish(new Error('failed'));
+          return;
+        }
+        if (connectionId !== undefined && transport !== undefined) {
+          dropLocal();
+          publish(pubsub, { _tag: 'Disconnected' });
+        }
+      });
+      socket.addEventListener('message', (event) => {
+        if (typeof event.data === 'string') {
+          const opened = handleControl(event.data);
+          if (opened !== undefined && !settled) {
+            settled = true;
+            clearTimeout(timer);
+            connectionId = opened.connectionId;
+            secret = opened.secret;
+            const nextTransport: Transport = {
+              sendControl: (text) => {
+                socket.send(text);
+              },
+              sendApp: (bytes) => {
+                socket.send(copyBytes(bytes));
+              },
+              close: () => {
+                socket.close();
+              },
+            };
+            transport = nextTransport;
+            resolve(nextTransport);
+          }
+          return;
+        }
+        if (event.data instanceof ArrayBuffer) {
+          handleApp(new Uint8Array(event.data));
+        }
+      });
+    });
+
+  const pollingHeaders = (): HeadersInit => ({
+    'content-type': 'application/octet-stream',
+    [connectionIdHeader]: connectionId ?? '',
+    [connectionSecretHeader]: secret ?? '',
+  });
+
+  const connectPolling = async (): Promise<Transport> => {
+    const opened = await fetch(httpUrl(options.url, path), {
+      method: 'POST',
+      credentials,
+    });
+    if (!opened.ok) {
+      throw new Error('failed');
+    }
+    const body = (await opened.json()) as { connectionId?: unknown; secret?: unknown };
+    if (typeof body.connectionId !== 'string' || body.connectionId === '' || typeof body.secret !== 'string') {
+      throw new Error('failed');
+    }
+    connectionId = body.connectionId;
+    secret = body.secret;
+
+    let stopped = false;
+    let nextSeq = 1;
+    let lastServerSeq = 0;
+    let sending = Promise.resolve();
+    const pending: Array<BatchMessage> = [];
+    let unacked: { seq: number; messages: Array<BatchMessage> } | undefined;
+
+    const post = async (suffix: string, payload: Uint8Array): Promise<Response> => {
+      return fetch(httpUrl(options.url, path, suffix), {
+        method: 'POST',
+        credentials,
+        headers: pollingHeaders(),
+        body: copyBytes(payload),
+      });
+    };
+
+    const deliver = (messages: ReadonlyArray<BatchMessage>): void => {
+      for (const message of messages) {
+        if (message.kind === controlKind) {
+          handleControl(new TextDecoder().decode(message.bytes));
+        } else if (message.kind === appKind) {
+          handleApp(message.bytes);
+        }
+      }
+    };
+
+    const pollLoop = async (): Promise<void> => {
+      while (!stopped && !closed) {
+        try {
+          const response = await post('/poll', encodeBatch({ seq: 0, ack: lastServerSeq, messages: [] }));
+          if (stopped || closed) {
+            return;
+          }
+          if (response.status === 204) {
+            continue;
+          }
+          if (!response.ok) {
+            throw new Error('poll failed');
+          }
+          const batch = decodeBatch(new Uint8Array(await response.arrayBuffer()));
+          if (batch === undefined) {
+            continue;
+          }
+          if (batch.seq === lastServerSeq + 1) {
+            lastServerSeq = batch.seq;
+            deliver(batch.messages);
+          } else if (batch.seq <= lastServerSeq) {
+            // duplicate of a batch already delivered
+          }
+        } catch {
+          if (stopped || closed) {
+            return;
+          }
+          await sleep(50);
+        }
+      }
+    };
+
+    const flushSend = async (): Promise<void> => {
+      while (!stopped && !closed) {
+        if (unacked === undefined) {
+          if (pending.length === 0) {
+            return;
+          }
+          unacked = { seq: nextSeq, messages: pending.splice(0) };
+          nextSeq += 1;
+        }
+        const current = unacked;
+        try {
+          const response = await post(
+            '/send',
+            encodeBatch({ seq: current.seq, ack: lastServerSeq, messages: current.messages }),
+          );
+          if (!response.ok) {
+            throw new Error('send failed');
+          }
+          const ackBody = (await response.json()) as { ack?: unknown };
+          if (typeof ackBody.ack === 'number' && ackBody.ack >= current.seq) {
+            unacked = undefined;
+          }
+        } catch {
+          if (stopped || closed) {
+            return;
+          }
+          await sleep(50);
+        }
+      }
+    };
+
+    const enqueue = (message: BatchMessage): void => {
+      pending.push(message);
+      sending = sending.then(flushSend, flushSend);
+    };
+
+    void pollLoop();
+
+    return {
+      sendControl: (text) => {
+        enqueue(encodeControlMessage(text));
+      },
+      sendApp: (bytes) => {
+        enqueue(encodeAppMessage(copyBytes(bytes)));
+      },
+      close: () => {
+        stopped = true;
+        void fetch(httpUrl(options.url, path, '/close'), {
+          method: 'POST',
+          credentials,
+          headers: pollingHeaders(),
+        });
+      },
+    };
+  };
+
   return {
     events: Stream.fromPubSub(pubsub),
     connect: () =>
-      Effect.callback<void, ConnectError>((resume) => {
-        if (closed) {
-          resume(Effect.fail(new ConnectError({ reason: 'closed' })));
-          return;
-        }
-        if (socket !== undefined && connectionId !== undefined) {
-          resume(Effect.void);
-          return;
-        }
-
-        let settled = false;
-        const fail = (reason: string): void => {
-          if (settled) {
+      Effect.tryPromise({
+        try: async () => {
+          if (closed) {
+            throw new ConnectError({ reason: 'closed' });
+          }
+          if (transport !== undefined && connectionId !== undefined) {
             return;
           }
-          settled = true;
-          closeSocket();
-          resume(Effect.fail(new ConnectError({ reason })));
-        };
-
-        let next: WebSocket;
-        try {
-          next = new WebSocket(url);
-        } catch {
-          fail('failed');
-          return;
-        }
-        next.binaryType = 'arraybuffer';
-        socket = next;
-
-        next.addEventListener('error', () => {
-          fail('failed');
-        });
-        next.addEventListener('close', () => {
-          if (!settled) {
-            fail('failed');
-            return;
-          }
-          if (connectionId !== undefined) {
-            connectionId = undefined;
-            socket = undefined;
-            rooms.clear();
-            failPendingJoins(new NotConnectedError());
-            publish(pubsub, { _tag: 'Disconnected' });
-          }
-        });
-        next.addEventListener('message', (event) => {
-          if (typeof event.data === 'string') {
-            const nextConnectionId = handleControl(event.data);
-            if (nextConnectionId === undefined || settled) {
-              return;
+          try {
+            await connectWebSocket();
+          } catch {
+            if (closed) {
+              throw new ConnectError({ reason: 'closed' });
             }
-            settled = true;
-            connectionId = nextConnectionId;
-            publish(pubsub, { _tag: 'Connected', connectionId: nextConnectionId });
-            resume(Effect.void);
-            return;
+            transport = await connectPolling();
           }
-          if (event.data instanceof ArrayBuffer) {
-            publish(pubsub, { _tag: 'MessageReceived', bytes: copyBytes(new Uint8Array(event.data)) });
+          if (connectionId === undefined) {
+            throw new ConnectError({ reason: 'failed' });
           }
-        });
+          publish(pubsub, { _tag: 'Connected', connectionId });
+        },
+        catch: (error) => (error instanceof ConnectError ? error : new ConnectError({ reason: 'failed' })),
       }),
     close: () =>
       Effect.sync(() => {
         closed = true;
         const hadConnection = connectionId !== undefined;
-        closeSocket();
+        const current = transport;
+        dropLocal();
+        current?.close();
         if (hadConnection) {
           publish(pubsub, { _tag: 'Disconnected' });
         }
       }),
     join: (roomId) =>
       Effect.callback<void, JoinRefusedError | NotConnectedError>((resume) => {
-        const current = requireSocket();
+        const current = requireTransport();
         if (current === undefined) {
           resume(Effect.fail(new NotConnectedError()));
           return;
@@ -255,25 +465,25 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
           },
         });
         pendingJoins.set(roomId, pending);
-        current.send(encodeControl({ type: 'join', roomId }));
+        current.sendControl(encodeControl({ type: 'join', roomId }));
       }),
     leave: (roomId) =>
       Effect.suspend(() => {
-        const current = requireSocket();
+        const current = requireTransport();
         if (current === undefined) {
           return Effect.fail(new NotConnectedError());
         }
-        current.send(encodeControl({ type: 'leave', roomId }));
+        current.sendControl(encodeControl({ type: 'leave', roomId }));
         rooms.delete(roomId);
         return Effect.void;
       }),
     send: (bytes) =>
       Effect.suspend(() => {
-        const current = requireSocket();
+        const current = requireTransport();
         if (current === undefined) {
           return Effect.fail(new NotConnectedError());
         }
-        current.send(copyBytes(bytes));
+        current.sendApp(bytes);
         return Effect.void;
       }),
   };
