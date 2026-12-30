@@ -116,7 +116,7 @@ The callback runs on every join, including the automatic rejoin after a reconnec
 
 A roster is the set of Connection ids in one Room. Members are told when a Connection joins or leaves, and a lost Connection leaves all of its Rooms. The roster holds no names, scores or other app data.
 
-Being on the roster means that the client-server link is up. It does not mean that a P2P link to that Peer is open.
+Being on the roster means that the server still counts the Connection as live. The browser may already be gone, or may have [reconnected under a new id](#when-a-connection-fails). It also does not mean that a P2P link to that Peer is open.
 
 ### Sending
 
@@ -196,7 +196,15 @@ The client reconnects automatically:
 2. It rejoins the Rooms it was in, and the join callback runs again for each.
 3. It builds a new mesh from the new rosters. Links under the old id are not reused.
 
-Other members see the old Connection leave and a new one join. The package does not replay messages sent while the client was away or in flight when the link dropped. After a reconnect, the app should send a fresh snapshot.
+Other members see a new Connection join and the old one leave, **in either order**. The client can notice a failure before the server does, so the new Connection may join while the old one is still on the roster. The overlap lasts until the server drops the old Connection, which can take as long as the [disconnect limits](#timers) allow.
+
+During the overlap, one browser appears under two Connection ids. The host and other members must tolerate that:
+
+- A join callback that limits how many Connections a Room may have must not refuse a returning browser because its old Connection is still counted.
+- The old id is a Peer that no longer responds. Its P2P link fails or closes on its own, without affecting the link to the new id.
+- `networking` does not know that the two ids are the same browser. Only the app can link them, using its own identity for the Player.
+
+The package does not replay messages sent while the client was away or in flight when the link dropped. After a reconnect, the app should send a fresh snapshot.
 
 ### Timers
 
@@ -271,6 +279,7 @@ The implementation has to decide these:
 - The HTTP path for upgrades and polling, and the wire format for control frames and polled app payloads.
 - How long to wait before giving up on WebSocket, and whether a polling client later tries WebSocket again.
 - Reconnect delay and backoff.
+- Whether a reconnecting client can tell the server to drop its old Connection at once, and how the server would verify that claim.
 - How a long-polling client notices a server that vanished without closing the open poll.
 - Whether a failed P2P link is retried while both Peers remain in the Room.
 - What happens when the host provides no join callback.
