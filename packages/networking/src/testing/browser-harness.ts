@@ -21,6 +21,7 @@ type Harness = {
   join: (roomId: string) => Promise<JoinResult>;
   leave: (roomId: string) => Promise<SendResult>;
   send: (bytes: ReadonlyArray<number>) => Promise<SendResult>;
+  sendToPeer: (connectionId: string, bytes: ReadonlyArray<number>) => Promise<SendResult>;
 };
 
 const events: Array<HarnessEvent> = [];
@@ -65,11 +66,15 @@ function recordEvent(event: unknown): void {
   events.push(recorded);
 }
 
+function withTestIceServers(options: NetworkingClientOptions): NetworkingClientOptions {
+  return { ...options, iceServers: options.iceServers ?? [] };
+}
+
 const harness: Harness = {
   events,
   create(options) {
     events.length = 0;
-    client = createNetworkingClient(options);
+    client = createNetworkingClient(withTestIceServers(options));
     Effect.runFork(Stream.runForEach(client.events, (event) => Effect.sync(() => recordEvent(event))));
   },
   async connect() {
@@ -102,6 +107,14 @@ const harness: Harness = {
   async send(bytes) {
     try {
       await Effect.runPromise(requireClient().send(new Uint8Array(bytes)));
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, tag: errorTag(error) };
+    }
+  },
+  async sendToPeer(connectionId, bytes) {
+    try {
+      await Effect.runPromise(requireClient().sendToPeer(connectionId, new Uint8Array(bytes)));
       return { ok: true };
     } catch (error) {
       return { ok: false, tag: errorTag(error) };
