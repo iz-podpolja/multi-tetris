@@ -16,6 +16,7 @@ import {
 } from './shared/batch';
 import { copyBytes, encodeControl, parseControl } from './shared/control';
 import { isUnderPath, normalizePath, pathnameOf } from './shared/path';
+import { resolveTimers } from './shared/timers';
 
 export class UnknownConnectionError extends Schema.TaggedError<UnknownConnectionError>()('UnknownConnectionError', {
   connectionId: Schema.String,
@@ -43,11 +44,22 @@ export type NetworkingServerEvent = ConnectionOpened | ConnectionClosed | Messag
 
 export type AuthorizeJoin = (connectionId: string, roomId: string) => boolean;
 
+export type NetworkingTimers = {
+  readonly pingIntervalMs?: number;
+  readonly disconnectLimitMs?: number;
+  readonly pollHoldMs?: number;
+  readonly websocketWaitMs?: number;
+  readonly reconnectInitialMaxMs?: number;
+  readonly reconnectMaxDelayMs?: number;
+  readonly reconnectStableMs?: number;
+};
+
 export type NetworkingServerOptions = {
   readonly httpServer: HttpServer;
   readonly path?: string;
   readonly authorizeJoin: AuthorizeJoin;
   readonly checkOrigin?: CheckOrigin;
+  readonly timers?: NetworkingTimers;
 };
 
 export type NetworkingServer = {
@@ -67,6 +79,8 @@ type LiveConnection = {
   sendControl: (message: Parameters<typeof encodeControl>[0]) => void;
   sendApp: (bytes: Uint8Array) => void;
   close: () => void;
+  touch: () => void;
+  stopWatching: () => void;
 };
 
 type PollingState = {
@@ -78,9 +92,9 @@ type PollingState = {
   held: ServerResponse | undefined;
   heldOrigin: string | undefined;
   holdTimer: ReturnType<typeof setTimeout> | undefined;
+  disconnectTimer: ReturnType<typeof setTimeout> | undefined;
 };
 
-const pollHoldMs = 20_000;
 const connectionIdHeader = 'x-networking-connection-id';
 const connectionSecretHeader = 'x-networking-connection-secret';
 
@@ -180,6 +194,7 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
   }
   const path = normalizePath(options.path);
   const checkOrigin = options.checkOrigin ?? defaultCheckOrigin;
+  const timers = resolveTimers(options.timers);
   const pubsub = Effect.runSync(PubSub.unbounded<NetworkingServerEvent>());
   const connections = new Map<string, LiveConnection>();
   const polling = new Map<string, PollingState>();
@@ -213,12 +228,17 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
       if (state.holdTimer !== undefined) {
         clearTimeout(state.holdTimer);
       }
+      if (state.disconnectTimer !== undefined) {
+        clearTimeout(state.disconnectTimer);
+      }
       if (state.held !== undefined && !state.held.writableEnded) {
         writeEmpty(state.held, 204, state.heldOrigin);
       }
       polling.delete(connectionId);
     }
+    const live = connections.get(connectionId);
     connections.delete(connectionId);
+    live?.stopWatching();
     for (const room of left) {
       notifyRoom(room.roomId, undefined, { type: 'memberLeft', roomId: room.roomId, connectionId });
     }
@@ -259,6 +279,18 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
         return;
       }
       notifyRoom(message.roomId, undefined, { type: 'memberLeft', roomId: message.roomId, connectionId });
+      return;
+    }
+    if (message.type === 'dropPrevious') {
+      if (message.connectionId === connectionId) {
+        return;
+      }
+      const previous = connections.get(message.connectionId);
+      if (previous === undefined || !secretsMatch(previous.secret, message.secret)) {
+        return;
+      }
+      previous.close();
+      dropConnection(message.connectionId);
     }
   };
 
@@ -285,6 +317,29 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
       state.unacked = { seq: state.outboundSeq, bytes: batch };
     }
     writeBytes(res, 200, state.unacked.bytes, corsOrigin);
+    armPollingDisconnect(connectionId);
+  };
+
+  const armPollingDisconnect = (connectionId: string): void => {
+    const state = polling.get(connectionId);
+    if (state === undefined || state.held !== undefined) {
+      return;
+    }
+    if (state.disconnectTimer !== undefined) {
+      clearTimeout(state.disconnectTimer);
+    }
+    state.disconnectTimer = setTimeout(() => {
+      dropConnection(connectionId);
+    }, timers.disconnectLimitMs);
+  };
+
+  const disarmPollingDisconnect = (connectionId: string): void => {
+    const state = polling.get(connectionId);
+    if (state === undefined || state.disconnectTimer === undefined) {
+      return;
+    }
+    clearTimeout(state.disconnectTimer);
+    state.disconnectTimer = undefined;
   };
 
   const queuePolling = (connectionId: string, message: BatchMessage): void => {
@@ -306,6 +361,27 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
     const id = randomUUID();
     const secret = randomBytes(32).toString('hex');
     if (kind === 'websocket' && websocket !== undefined) {
+      let pingTimer: ReturnType<typeof setInterval> | undefined;
+      let silenceTimer: ReturnType<typeof setTimeout> | undefined;
+      const stopWatching = (): void => {
+        if (pingTimer !== undefined) {
+          clearInterval(pingTimer);
+          pingTimer = undefined;
+        }
+        if (silenceTimer !== undefined) {
+          clearTimeout(silenceTimer);
+          silenceTimer = undefined;
+        }
+      };
+      const touch = (): void => {
+        if (silenceTimer !== undefined) {
+          clearTimeout(silenceTimer);
+        }
+        silenceTimer = setTimeout(() => {
+          dropConnection(id);
+          websocket.close();
+        }, timers.disconnectLimitMs);
+      };
       const connection: LiveConnection = {
         id,
         secret,
@@ -318,8 +394,14 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
         close: () => {
           websocket.close();
         },
+        touch,
+        stopWatching,
       };
       connections.set(id, connection);
+      touch();
+      pingTimer = setInterval(() => {
+        connection.sendControl({ type: 'ping' });
+      }, timers.pingIntervalMs);
       return connection;
     }
 
@@ -332,6 +414,7 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
       held: undefined,
       heldOrigin: undefined,
       holdTimer: undefined,
+      disconnectTimer: undefined,
     };
     polling.set(id, state);
     const connection: LiveConnection = {
@@ -346,8 +429,22 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
       close: () => {
         dropConnection(id);
       },
+      touch: () => {
+        if (state.held !== undefined) {
+          disarmPollingDisconnect(id);
+          return;
+        }
+        armPollingDisconnect(id);
+      },
+      stopWatching: () => {
+        if (state.disconnectTimer !== undefined) {
+          clearTimeout(state.disconnectTimer);
+          state.disconnectTimer = undefined;
+        }
+      },
     };
     connections.set(id, connection);
+    armPollingDisconnect(id);
     return connection;
   };
 
@@ -399,7 +496,12 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
       await readBody(req);
       const connection = openConnection('polling');
       publish(pubsub, { _tag: 'ConnectionOpened', connectionId: connection.id });
-      writeJson(res, 200, { connectionId: connection.id, secret: connection.secret }, corsOrigin);
+      writeJson(
+        res,
+        200,
+        { connectionId: connection.id, secret: connection.secret, pollHoldMs: timers.pollHoldMs },
+        corsOrigin,
+      );
       return;
     }
 
@@ -467,14 +569,16 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
       if (auth.state.unacked !== undefined || auth.state.outbound.length > 0) {
         auth.state.held = res;
         auth.state.heldOrigin = corsOrigin;
+        disarmPollingDisconnect(auth.connection.id);
         flushPoll(auth.connection.id, corsOrigin);
         return;
       }
       auth.state.held = res;
       auth.state.heldOrigin = corsOrigin;
+      disarmPollingDisconnect(auth.connection.id);
       auth.state.holdTimer = setTimeout(() => {
         flushPoll(auth.connection.id, corsOrigin);
-      }, pollHoldMs);
+      }, timers.pollHoldMs);
       req.on('close', () => {
         if (auth.state.held === res) {
           auth.state.held = undefined;
@@ -483,6 +587,7 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
             clearTimeout(auth.state.holdTimer);
             auth.state.holdTimer = undefined;
           }
+          armPollingDisconnect(auth.connection.id);
         }
       });
       return;
@@ -533,6 +638,7 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
         if (!connections.has(connection.id)) {
           return;
         }
+        connection.touch();
         if (isBinary) {
           publish(pubsub, { _tag: 'MessageReceived', connectionId: connection.id, bytes: rawBytes(data) });
           return;

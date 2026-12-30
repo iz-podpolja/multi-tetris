@@ -37,6 +37,20 @@ export type JoinRefusedControl = {
   readonly roomId: string;
 };
 
+export type DropPreviousControl = {
+  readonly type: 'dropPrevious';
+  readonly connectionId: string;
+  readonly secret: string;
+};
+
+export type PingControl = {
+  readonly type: 'ping';
+};
+
+export type PongControl = {
+  readonly type: 'pong';
+};
+
 export type ControlMessage =
   | ConnectedControl
   | JoinControl
@@ -44,7 +58,10 @@ export type ControlMessage =
   | RosterControl
   | MemberJoinedControl
   | MemberLeftControl
-  | JoinRefusedControl;
+  | JoinRefusedControl
+  | DropPreviousControl
+  | PingControl
+  | PongControl;
 
 type ControlFields = {
   readonly type?: unknown;
@@ -111,6 +128,14 @@ export function parseControl(text: string): ControlMessage | undefined {
         : undefined;
     case 'joinRefused':
       return nonEmptyString(parsed.roomId) ? { type: 'joinRefused', roomId: parsed.roomId } : undefined;
+    case 'dropPrevious':
+      return nonEmptyString(parsed.connectionId) && nonEmptyString(parsed.secret)
+        ? { type: 'dropPrevious', connectionId: parsed.connectionId, secret: parsed.secret }
+        : undefined;
+    case 'ping':
+      return { type: 'ping' };
+    case 'pong':
+      return { type: 'pong' };
     default:
       return undefined;
   }
