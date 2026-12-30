@@ -1,4 +1,4 @@
-import type { Server } from 'node:http';
+import { createServer, type Server } from 'node:http';
 import { Effect, Option, Stream } from 'effect';
 import type { Browser, Page } from 'playwright';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
@@ -104,6 +104,16 @@ describe('Rooms and bytes over WebSocket', () => {
     const connectionId = await createAndConnect(page, origin);
     return { page, connectionId };
   }
+
+  it('requires authorizeJoin to create a server', () => {
+    const httpServer = createServer();
+    expect(() =>
+      createNetworkingServer({
+        httpServer,
+        authorizeJoin: undefined as unknown as (connectionId: string, roomId: string) => boolean,
+      }),
+    ).toThrow(/authorizeJoin/);
+  });
 
   it('runs authorizeJoin on every join and gives the joining client the roster', async () => {
     const joins: Array<{ connectionId: string; roomId: string }> = [];

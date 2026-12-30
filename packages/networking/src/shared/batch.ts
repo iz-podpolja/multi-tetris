@@ -82,3 +82,19 @@ export function encodeControlMessage(text: string): BatchMessage {
 export function encodeAppMessage(bytes: Uint8Array): BatchMessage {
   return { kind: appKind, bytes };
 }
+
+export async function forEachBatchMessage(
+  messages: ReadonlyArray<BatchMessage>,
+  handlers: {
+    readonly control: (text: string) => void | Promise<void>;
+    readonly app: (bytes: Uint8Array) => void | Promise<void>;
+  },
+): Promise<void> {
+  for (const message of messages) {
+    if (message.kind === controlKind) {
+      await handlers.control(new TextDecoder().decode(message.bytes));
+    } else if (message.kind === appKind) {
+      await handlers.app(message.bytes);
+    }
+  }
+}

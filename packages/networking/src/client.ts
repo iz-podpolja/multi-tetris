@@ -1,18 +1,24 @@
 import { Effect, PubSub, Schema, Stream } from 'effect';
-import { createMesh, defaultIceServers, defaultP2pMessageBytes, defaultPeerQueueBytes, type Mesh } from './client/mesh';
+import { createMesh, defaultIceServers, type Mesh } from './client/mesh';
 import {
-  appKind,
   type BatchMessage,
-  controlKind,
   decodeBatch,
   encodeAppMessage,
   encodeBatch,
   encodeControlMessage,
+  forEachBatchMessage,
 } from './shared/batch';
 import { copyBytes, encodeControl, parseControl, type SignalControl } from './shared/control';
-import { resolveLimits } from './shared/limits';
+import { MessageTooLargeError } from './shared/errors';
+import { connectionIdHeader, connectionSecretHeader } from './shared/headers';
+import {
+  type ClientNetworkingLimits,
+  resolveLimits,
+  resolveP2pMessageBytes,
+  resolvePeerQueueBytes,
+} from './shared/limits';
 import { normalizePath } from './shared/path';
-import { resolveTimers } from './shared/timers';
+import { type ClientNetworkingTimers, resolveTimers } from './shared/timers';
 
 export class ConnectError extends Schema.TaggedError<ConnectError>()('ConnectError', {
   reason: Schema.String,
@@ -28,10 +34,7 @@ export class PeerUnavailableError extends Schema.TaggedError<PeerUnavailableErro
   connectionId: Schema.String,
 }) {}
 
-export class MessageTooLargeError extends Schema.TaggedError<MessageTooLargeError>()('MessageTooLargeError', {
-  byteLength: Schema.Number,
-  limit: Schema.Number,
-}) {}
+export { MessageTooLargeError };
 
 export type Connected = {
   readonly _tag: 'Connected';
@@ -84,22 +87,8 @@ export type NetworkingClientEvent =
   | PeerLost
   | PeerMessageReceived;
 
-export type NetworkingTimers = {
-  readonly pingIntervalMs?: number;
-  readonly disconnectLimitMs?: number;
-  readonly pollHoldMs?: number;
-  readonly websocketWaitMs?: number;
-  readonly reconnectInitialMaxMs?: number;
-  readonly reconnectMaxDelayMs?: number;
-  readonly reconnectStableMs?: number;
-};
-
-export type NetworkingLimits = {
-  readonly messageBytes?: number;
-  readonly queueBytes?: number;
-  readonly p2pMessageBytes?: number;
-  readonly peerQueueBytes?: number;
-};
+export type NetworkingTimers = ClientNetworkingTimers;
+export type NetworkingLimits = ClientNetworkingLimits;
 
 export type NetworkingClientOptions = {
   readonly url: string;
@@ -133,9 +122,6 @@ type Transport = {
   sendApp: (bytes: Uint8Array) => void;
   close: () => void;
 };
-
-const connectionIdHeader = 'x-networking-connection-id';
-const connectionSecretHeader = 'x-networking-connection-secret';
 
 function websocketUrl(url: string, path: string): string {
   const parsed = new URL(url);
@@ -184,14 +170,8 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
   const timers = resolveTimers(options.timers);
   const limits = resolveLimits(options.limits);
   const iceServers = options.iceServers ?? defaultIceServers;
-  const p2pMessageBytes =
-    typeof options.limits?.p2pMessageBytes === 'number' && options.limits.p2pMessageBytes >= 0
-      ? options.limits.p2pMessageBytes
-      : defaultP2pMessageBytes;
-  const peerQueueBytes =
-    typeof options.limits?.peerQueueBytes === 'number' && options.limits.peerQueueBytes >= 0
-      ? options.limits.peerQueueBytes
-      : defaultPeerQueueBytes;
+  const p2pMessageBytes = resolveP2pMessageBytes(options.limits);
+  const peerQueueBytes = resolvePeerQueueBytes(options.limits);
   const pubsub = Effect.runSync(PubSub.unbounded<NetworkingClientEvent>());
   const pendingSignals = new Map<string, Array<SignalControl>>();
 
@@ -429,7 +409,7 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
         }
       };
 
-      const touch = (): void => {
+      const resetSilenceTimer = (): void => {
         clearSilence();
         silenceTimer = setTimeout(() => {
           socket.close();
@@ -467,7 +447,7 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
       });
       socket.addEventListener('message', (event) => {
         if (settled) {
-          touch();
+          resetSilenceTimer();
         }
         if (typeof event.data === 'string') {
           const opened = handleControl(event.data);
@@ -488,7 +468,7 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
               },
             };
             transport = nextTransport;
-            touch();
+            resetSilenceTimer();
             resolve(nextTransport);
           }
           return;
@@ -506,10 +486,20 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
   });
 
   const connectPolling = async (): Promise<Transport> => {
-    const opened = await fetch(httpUrl(options.url, path), {
-      method: 'POST',
-      credentials,
-    });
+    const openController = new AbortController();
+    const openTimer = setTimeout(() => {
+      openController.abort();
+    }, timers.websocketWaitMs);
+    let opened: Response;
+    try {
+      opened = await fetch(httpUrl(options.url, path), {
+        method: 'POST',
+        credentials,
+        signal: openController.signal,
+      });
+    } finally {
+      clearTimeout(openTimer);
+    }
     if (!opened.ok) {
       throw new Error('failed');
     }
@@ -527,10 +517,13 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
 
     let stopped = false;
     let nextSeq = 1;
+    let nextPollSeq = 1;
     let lastServerSeq = 0;
+    let lastHeard = Date.now();
     let sending = Promise.resolve();
     const pending: Array<BatchMessage> = [];
     let unacked: { seq: number; messages: Array<BatchMessage> } | undefined;
+    let unackedPoll: { seq: number } | undefined;
 
     const post = async (suffix: string, payload: Uint8Array, timeoutMs?: number): Promise<Response> => {
       if (timeoutMs === undefined) {
@@ -559,37 +552,49 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
     };
 
     const deliver = (messages: ReadonlyArray<BatchMessage>): void => {
-      for (const message of messages) {
-        if (message.kind === controlKind) {
-          handleControl(new TextDecoder().decode(message.bytes));
-        } else if (message.kind === appKind) {
-          handleApp(message.bytes);
-        }
-      }
+      void forEachBatchMessage(messages, {
+        control: (text) => {
+          handleControl(text);
+        },
+        app: (bytes) => {
+          handleApp(bytes);
+        },
+      });
     };
 
     const pollLoop = async (): Promise<void> => {
       while (!stopped && !closed) {
-        const started = Date.now();
+        const remainingMs = silenceLimitMs - (Date.now() - lastHeard);
+        if (remainingMs <= 0) {
+          return;
+        }
+        if (unackedPoll === undefined) {
+          unackedPoll = { seq: nextPollSeq };
+          nextPollSeq += 1;
+        }
         try {
           const response = await post(
             '/poll',
-            encodeBatch({ seq: 0, ack: lastServerSeq, messages: [] }),
-            silenceLimitMs,
+            encodeBatch({ seq: unackedPoll.seq, ack: lastServerSeq, messages: [] }),
+            remainingMs,
           );
           if (stopped || closed) {
             return;
           }
-          if (response.status === 204) {
-            continue;
-          }
           if (response.status === 403) {
             return;
+          }
+          if (response.status === 204) {
+            lastHeard = Date.now();
+            unackedPoll = undefined;
+            continue;
           }
           if (!response.ok) {
             throw new Error('poll failed');
           }
           const batch = decodeBatch(new Uint8Array(await response.arrayBuffer()));
+          lastHeard = Date.now();
+          unackedPoll = undefined;
           if (batch === undefined) {
             continue;
           }
@@ -603,7 +608,7 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
           if (stopped || closed) {
             return;
           }
-          if (Date.now() - started >= silenceLimitMs) {
+          if (Date.now() - lastHeard >= silenceLimitMs) {
             return;
           }
           await sleep(50);
@@ -634,11 +639,15 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
             throw new Error('send failed');
           }
           const ackBody = (await response.json()) as { ack?: unknown };
+          lastHeard = Date.now();
           if (typeof ackBody.ack === 'number' && ackBody.ack >= current.seq) {
             unacked = undefined;
           }
         } catch {
           if (stopped || closed) {
+            return;
+          }
+          if (Date.now() - lastHeard >= silenceLimitMs) {
             return;
           }
           await sleep(50);
@@ -653,7 +662,8 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
 
     const watchPolling = async (): Promise<void> => {
       await pollLoop();
-      if (!stopped && !closed && connectionId !== undefined && transport !== undefined) {
+      stopped = true;
+      if (!closed && connectionId !== undefined && transport !== undefined) {
         loseConnection();
       }
     };

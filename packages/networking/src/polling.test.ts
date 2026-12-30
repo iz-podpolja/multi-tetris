@@ -96,6 +96,7 @@ describe('Long-polling fallback', () => {
   async function startAttachedServer(
     authorizeJoin: (connectionId: string, roomId: string) => boolean = () => true,
     path?: string,
+    timers?: Record<string, number>,
   ): Promise<{
     readonly port: number;
     readonly origin: string;
@@ -110,6 +111,7 @@ describe('Long-polling fallback', () => {
       httpServer,
       path,
       authorizeJoin,
+      timers,
     });
     await Effect.runPromise(networking.start());
     const page = await openHarness(browser, origin);
@@ -362,6 +364,65 @@ describe('Long-polling fallback', () => {
       console.error = original.error;
     }
   }, 20_000);
+
+  it('numbers client poll batches instead of sending seq 0 every time', async () => {
+    const timers = { pollHoldMs: 80, disconnectLimitMs: 200 };
+    const { origin, networking, page } = await startAttachedServer(() => true, undefined, timers);
+    await blockWebSocket(page);
+    const pollSeqs: Array<number> = [];
+    page.on('request', (request) => {
+      if (request.method() !== 'POST' || !request.url().endsWith('/networking/poll')) {
+        return;
+      }
+      const body = request.postDataBuffer();
+      if (body === null || body.byteLength < 4) {
+        return;
+      }
+      pollSeqs.push(body.readUInt32BE(0));
+    });
+
+    await createAndConnect(page, origin, { timers });
+    await expect.poll(() => pollSeqs.length, { timeout: 5_000 }).toBeGreaterThanOrEqual(2);
+    expect(pollSeqs.every((seq) => seq > 0)).toBe(true);
+    expect(pollSeqs[1]).toBe((pollSeqs[0] ?? 0) + 1);
+
+    await harnessClose(page);
+    await Effect.runPromise(networking.stop());
+  }, 15_000);
+
+  it('fails a hung first polling connect with ConnectError and does not retry', async () => {
+    const { origin, networking, page } = await startAttachedServer();
+    await blockWebSocket(page);
+    await page.route(`${origin}/networking`, () => {
+      // Leave the opening POST unanswered so the first connect cannot finish.
+    });
+
+    await page.evaluate(
+      ({ url, timers }) => {
+        (
+          globalThis as unknown as {
+            harness: { create: (options: { url: string; timers?: Record<string, number> }) => void };
+          }
+        ).harness.create({ url, timers });
+      },
+      { url: origin, timers: { websocketWaitMs: 40 } },
+    );
+    const started = Date.now();
+    const result = await page.evaluate(() =>
+      (
+        globalThis as unknown as {
+          harness: { connect: () => Promise<{ ok: boolean; tag?: string }> };
+        }
+      ).harness.connect(),
+    );
+    expect(result).toEqual({ ok: false, tag: 'ConnectError' });
+    expect(Date.now() - started).toBeLessThan(8_000);
+
+    const opened = waitForServerEvent(networking.events, 'ConnectionOpened', '400 millis');
+    await expect(opened).rejects.toThrow();
+
+    await Effect.runPromise(networking.stop());
+  }, 15_000);
 
   it('loses and duplicates nothing when a polling request is broken', async () => {
     const { origin, networking, page } = await startAttachedServer();
