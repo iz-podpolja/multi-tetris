@@ -270,14 +270,21 @@ export async function harnessClose(page: Page): Promise<void> {
   );
 }
 
-export async function createAndConnect(page: Page, url: string): Promise<string> {
-  await page.evaluate((origin) => {
-    (
-      globalThis as unknown as {
-        harness: { create: (options: { url: string }) => void };
-      }
-    ).harness.create({ url: origin });
-  }, url);
+export async function createAndConnect(
+  page: Page,
+  url: string,
+  extra: { readonly path?: string; readonly sendCookies?: boolean; readonly timeoutMs?: number } = {},
+): Promise<string> {
+  await page.evaluate(
+    ({ origin, path, sendCookies }) => {
+      (
+        globalThis as unknown as {
+          harness: { create: (options: { url: string; path?: string; sendCookies?: boolean }) => void };
+        }
+      ).harness.create({ url: origin, path, sendCookies });
+    },
+    { origin: url, path: extra.path, sendCookies: extra.sendCookies },
+  );
   const connected = page.evaluate(() =>
     (
       globalThis as unknown as {
@@ -285,7 +292,7 @@ export async function createAndConnect(page: Page, url: string): Promise<string>
       }
     ).harness.connect(),
   );
-  const event = await waitForHarnessEvent(page, 'Connected');
+  const event = await waitForHarnessEvent(page, 'Connected', extra.timeoutMs);
   expectConnect(await connected);
   if (event.connectionId === undefined || event.connectionId === '') {
     throw new Error('missing connection id');

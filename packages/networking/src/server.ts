@@ -1,12 +1,21 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import type { Server as HttpServer, IncomingMessage, ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { Effect, PubSub, Schema, Stream } from 'effect';
 import { type RawData, type WebSocket, WebSocketServer } from 'ws';
 import { defaultCheckOrigin, headerValue } from './server/origin';
 import { createRoomRegistry } from './server/rooms';
+import {
+  appKind,
+  type BatchMessage,
+  controlKind,
+  decodeBatch,
+  encodeAppMessage,
+  encodeBatch,
+  encodeControlMessage,
+} from './shared/batch';
 import { copyBytes, encodeControl, parseControl } from './shared/control';
-import { isUnderPath, normalizePath } from './shared/path';
+import { isUnderPath, normalizePath, pathnameOf } from './shared/path';
 
 export class UnknownConnectionError extends Schema.TaggedError<UnknownConnectionError>()('UnknownConnectionError', {
   connectionId: Schema.String,
@@ -52,6 +61,29 @@ export type NetworkingServer = {
 type RequestListener = (req: IncomingMessage, res: ServerResponse) => void;
 type UpgradeListener = (req: IncomingMessage, socket: Duplex, head: Buffer) => void;
 
+type LiveConnection = {
+  readonly id: string;
+  readonly secret: string;
+  sendControl: (message: Parameters<typeof encodeControl>[0]) => void;
+  sendApp: (bytes: Uint8Array) => void;
+  close: () => void;
+};
+
+type PollingState = {
+  outbound: Array<BatchMessage>;
+  outboundSeq: number;
+  lastClientSeq: number;
+  lastClientAck: number;
+  unacked: { seq: number; bytes: Uint8Array } | undefined;
+  held: ServerResponse | undefined;
+  heldOrigin: string | undefined;
+  holdTimer: ReturnType<typeof setTimeout> | undefined;
+};
+
+const pollHoldMs = 20_000;
+const connectionIdHeader = 'x-networking-connection-id';
+const connectionSecretHeader = 'x-networking-connection-secret';
+
 function publish(pubsub: PubSub.PubSub<NetworkingServerEvent>, event: NetworkingServerEvent): void {
   Effect.runSync(PubSub.publish(pubsub, event));
 }
@@ -86,6 +118,62 @@ function sendBytes(websocket: WebSocket, bytes: Uint8Array): void {
   }
 }
 
+function readBody(req: IncomingMessage): Promise<Uint8Array> {
+  return new Promise((resolve, reject) => {
+    const chunks: Array<Buffer> = [];
+    req.on('data', (chunk: Buffer | string) => {
+      chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+    });
+    req.on('end', () => {
+      resolve(copyBytes(Buffer.concat(chunks)));
+    });
+    req.on('error', reject);
+  });
+}
+
+function writeJson(res: ServerResponse, status: number, body: unknown, origin: string | undefined): void {
+  const headers: Record<string, string> = { 'content-type': 'application/json; charset=utf-8' };
+  applyCors(headers, origin);
+  res.writeHead(status, headers);
+  res.end(JSON.stringify(body));
+}
+
+function writeBytes(res: ServerResponse, status: number, bytes: Uint8Array, origin: string | undefined): void {
+  const headers: Record<string, string> = { 'content-type': 'application/octet-stream' };
+  applyCors(headers, origin);
+  res.writeHead(status, headers);
+  res.end(Buffer.from(bytes));
+}
+
+function writeEmpty(res: ServerResponse, status: number, origin: string | undefined): void {
+  const headers: Record<string, string> = {};
+  applyCors(headers, origin);
+  res.writeHead(status, headers);
+  res.end();
+}
+
+function applyCors(headers: Record<string, string>, origin: string | undefined): void {
+  if (origin === undefined || origin === '') {
+    return;
+  }
+  headers['access-control-allow-origin'] = origin;
+  headers['vary'] = 'Origin';
+  headers['access-control-allow-methods'] = 'POST, OPTIONS';
+  headers['access-control-allow-headers'] = `content-type, ${connectionIdHeader}, ${connectionSecretHeader}`;
+  headers['access-control-allow-credentials'] = 'true';
+}
+
+function secretsMatch(expected: string, actual: string | undefined): boolean {
+  if (actual === undefined || actual.length !== expected.length) {
+    return false;
+  }
+  let mismatch = 0;
+  for (let index = 0; index < expected.length; index += 1) {
+    mismatch |= expected.charCodeAt(index) ^ actual.charCodeAt(index);
+  }
+  return mismatch === 0;
+}
+
 export function createNetworkingServer(options: NetworkingServerOptions): NetworkingServer {
   if (typeof options.authorizeJoin !== 'function') {
     throw new TypeError('authorizeJoin is required');
@@ -93,7 +181,8 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
   const path = normalizePath(options.path);
   const checkOrigin = options.checkOrigin ?? defaultCheckOrigin;
   const pubsub = Effect.runSync(PubSub.unbounded<NetworkingServerEvent>());
-  const connections = new Map<string, WebSocket>();
+  const connections = new Map<string, LiveConnection>();
+  const polling = new Map<string, PollingState>();
   const rooms = createRoomRegistry();
 
   let started = false;
@@ -110,10 +199,7 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
       if (memberId === except) {
         continue;
       }
-      const websocket = connections.get(memberId);
-      if (websocket !== undefined) {
-        sendControl(websocket, message);
-      }
+      connections.get(memberId)?.sendControl(message);
     }
   };
 
@@ -122,6 +208,16 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
       return;
     }
     const left = rooms.leaveAll(connectionId);
+    const state = polling.get(connectionId);
+    if (state !== undefined) {
+      if (state.holdTimer !== undefined) {
+        clearTimeout(state.holdTimer);
+      }
+      if (state.held !== undefined && !state.held.writableEnded) {
+        writeEmpty(state.held, 204, state.heldOrigin);
+      }
+      polling.delete(connectionId);
+    }
     connections.delete(connectionId);
     for (const room of left) {
       notifyRoom(room.roomId, undefined, { type: 'memberLeft', roomId: room.roomId, connectionId });
@@ -129,7 +225,11 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
     publish(pubsub, { _tag: 'ConnectionClosed', connectionId });
   };
 
-  const handleControl = (connectionId: string, websocket: WebSocket, text: string): void => {
+  const handleControl = (connectionId: string, text: string): void => {
+    const connection = connections.get(connectionId);
+    if (connection === undefined) {
+      return;
+    }
     const message = parseControl(text);
     if (message === undefined) {
       return;
@@ -142,11 +242,11 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
         allowed = false;
       }
       if (!allowed) {
-        sendControl(websocket, { type: 'joinRefused', roomId: message.roomId });
+        connection.sendControl({ type: 'joinRefused', roomId: message.roomId });
         return;
       }
       const members = rooms.join(connectionId, message.roomId);
-      sendControl(websocket, { type: 'roster', roomId: message.roomId, connectionIds: members });
+      connection.sendControl({ type: 'roster', roomId: message.roomId, connectionIds: members });
       notifyRoom(message.roomId, connectionId, {
         type: 'memberJoined',
         roomId: message.roomId,
@@ -162,10 +262,238 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
     }
   };
 
+  const flushPoll = (connectionId: string, origin: string | undefined): void => {
+    const state = polling.get(connectionId);
+    if (state === undefined || state.held === undefined) {
+      return;
+    }
+    const res = state.held;
+    const corsOrigin = origin ?? state.heldOrigin;
+    state.held = undefined;
+    state.heldOrigin = undefined;
+    if (state.holdTimer !== undefined) {
+      clearTimeout(state.holdTimer);
+      state.holdTimer = undefined;
+    }
+    if (state.unacked === undefined) {
+      state.outboundSeq += 1;
+      const batch = encodeBatch({
+        seq: state.outboundSeq,
+        ack: state.lastClientSeq,
+        messages: state.outbound.splice(0),
+      });
+      state.unacked = { seq: state.outboundSeq, bytes: batch };
+    }
+    writeBytes(res, 200, state.unacked.bytes, corsOrigin);
+  };
+
+  const queuePolling = (connectionId: string, message: BatchMessage): void => {
+    const state = polling.get(connectionId);
+    if (state === undefined) {
+      return;
+    }
+    if (state.unacked !== undefined) {
+      state.outbound.push(message);
+      return;
+    }
+    state.outbound.push(message);
+    if (state.held !== undefined) {
+      flushPoll(connectionId, undefined);
+    }
+  };
+
+  const openConnection = (kind: 'websocket' | 'polling', websocket?: WebSocket): LiveConnection => {
+    const id = randomUUID();
+    const secret = randomBytes(32).toString('hex');
+    if (kind === 'websocket' && websocket !== undefined) {
+      const connection: LiveConnection = {
+        id,
+        secret,
+        sendControl: (message) => {
+          sendControl(websocket, message);
+        },
+        sendApp: (bytes) => {
+          sendBytes(websocket, bytes);
+        },
+        close: () => {
+          websocket.close();
+        },
+      };
+      connections.set(id, connection);
+      return connection;
+    }
+
+    const state: PollingState = {
+      outbound: [],
+      outboundSeq: 0,
+      lastClientSeq: 0,
+      lastClientAck: 0,
+      unacked: undefined,
+      held: undefined,
+      heldOrigin: undefined,
+      holdTimer: undefined,
+    };
+    polling.set(id, state);
+    const connection: LiveConnection = {
+      id,
+      secret,
+      sendControl: (message) => {
+        queuePolling(id, encodeControlMessage(encodeControl(message)));
+      },
+      sendApp: (bytes) => {
+        queuePolling(id, encodeAppMessage(copyBytes(bytes)));
+      },
+      close: () => {
+        dropConnection(id);
+      },
+    };
+    connections.set(id, connection);
+    return connection;
+  };
+
+  const authenticatePolling = (
+    req: IncomingMessage,
+  ): { readonly connection: LiveConnection; readonly state: PollingState } | undefined => {
+    const connectionId = headerValue(req.headers[connectionIdHeader]);
+    const secret = headerValue(req.headers[connectionSecretHeader]);
+    if (connectionId === undefined || secret === undefined) {
+      return undefined;
+    }
+    const connection = connections.get(connectionId);
+    const state = polling.get(connectionId);
+    if (connection === undefined || state === undefined || !secretsMatch(connection.secret, secret)) {
+      return undefined;
+    }
+    return { connection, state };
+  };
+
+  const handlePolling = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    const origin = headerValue(req.headers.origin);
+    const host = headerValue(req.headers.host);
+    const accepted = checkOrigin(origin, host);
+    const corsOrigin = accepted ? origin : undefined;
+
+    if (req.method === 'OPTIONS') {
+      if (!accepted) {
+        writeEmpty(res, 403, undefined);
+        return;
+      }
+      writeEmpty(res, 204, corsOrigin);
+      return;
+    }
+
+    if (req.method !== 'POST') {
+      writeEmpty(res, 405, corsOrigin);
+      return;
+    }
+
+    if (!accepted) {
+      writeEmpty(res, 403, undefined);
+      return;
+    }
+
+    const pathname = pathnameOf(req.url);
+    const suffix = pathname === path ? '' : pathname.slice(path.length);
+
+    if (suffix === '' || suffix === '/') {
+      await readBody(req);
+      const connection = openConnection('polling');
+      publish(pubsub, { _tag: 'ConnectionOpened', connectionId: connection.id });
+      writeJson(res, 200, { connectionId: connection.id, secret: connection.secret }, corsOrigin);
+      return;
+    }
+
+    const auth = authenticatePolling(req);
+    if (auth === undefined) {
+      await readBody(req);
+      writeEmpty(res, 403, corsOrigin);
+      return;
+    }
+
+    if (suffix === '/close') {
+      await readBody(req);
+      writeEmpty(res, 204, corsOrigin);
+      dropConnection(auth.connection.id);
+      return;
+    }
+
+    if (suffix === '/send') {
+      const body = await readBody(req);
+      const batch = decodeBatch(body);
+      if (batch === undefined) {
+        writeEmpty(res, 400, corsOrigin);
+        return;
+      }
+      if (auth.state.unacked !== undefined && batch.ack >= auth.state.unacked.seq) {
+        auth.state.unacked = undefined;
+        auth.state.lastClientAck = batch.ack;
+      }
+      if (batch.seq === auth.state.lastClientSeq + 1) {
+        auth.state.lastClientSeq = batch.seq;
+        for (const message of batch.messages) {
+          if (message.kind === controlKind) {
+            handleControl(auth.connection.id, new TextDecoder().decode(message.bytes));
+          } else if (message.kind === appKind) {
+            publish(pubsub, {
+              _tag: 'MessageReceived',
+              connectionId: auth.connection.id,
+              bytes: copyBytes(message.bytes),
+            });
+          }
+        }
+      }
+      writeJson(res, 200, { ack: auth.state.lastClientSeq }, corsOrigin);
+      if (auth.state.held !== undefined && (auth.state.outbound.length > 0 || auth.state.unacked !== undefined)) {
+        flushPoll(auth.connection.id, corsOrigin);
+      }
+      return;
+    }
+
+    if (suffix === '/poll') {
+      const body = await readBody(req);
+      const batch = decodeBatch(body);
+      if (batch !== undefined && batch.ack >= (auth.state.unacked?.seq ?? 0) && batch.ack > 0) {
+        if (auth.state.unacked !== undefined && batch.ack >= auth.state.unacked.seq) {
+          auth.state.unacked = undefined;
+          auth.state.lastClientAck = batch.ack;
+        }
+      }
+      if (auth.state.held !== undefined && !auth.state.held.writableEnded) {
+        writeEmpty(auth.state.held, 204, auth.state.heldOrigin);
+      }
+      if (auth.state.holdTimer !== undefined) {
+        clearTimeout(auth.state.holdTimer);
+      }
+      if (auth.state.unacked !== undefined || auth.state.outbound.length > 0) {
+        auth.state.held = res;
+        auth.state.heldOrigin = corsOrigin;
+        flushPoll(auth.connection.id, corsOrigin);
+        return;
+      }
+      auth.state.held = res;
+      auth.state.heldOrigin = corsOrigin;
+      auth.state.holdTimer = setTimeout(() => {
+        flushPoll(auth.connection.id, corsOrigin);
+      }, pollHoldMs);
+      req.on('close', () => {
+        if (auth.state.held === res) {
+          auth.state.held = undefined;
+          auth.state.heldOrigin = undefined;
+          if (auth.state.holdTimer !== undefined) {
+            clearTimeout(auth.state.holdTimer);
+            auth.state.holdTimer = undefined;
+          }
+        }
+      });
+      return;
+    }
+
+    writeEmpty(res, 404, corsOrigin);
+  };
+
   const onRequest: RequestListener = (req, res) => {
     if (isUnderPath(req.url, path)) {
-      res.writeHead(404);
-      res.end();
+      void handlePolling(req, res);
       return;
     }
     for (const listener of previousRequestListeners) {
@@ -198,23 +526,22 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
     }
 
     wss.handleUpgrade(req, socket, head, (websocket) => {
-      const connectionId = randomUUID();
-      connections.set(connectionId, websocket);
-      publish(pubsub, { _tag: 'ConnectionOpened', connectionId });
-      sendControl(websocket, { type: 'connected', connectionId });
+      const connection = openConnection('websocket', websocket);
+      publish(pubsub, { _tag: 'ConnectionOpened', connectionId: connection.id });
+      sendControl(websocket, { type: 'connected', connectionId: connection.id, secret: connection.secret });
       websocket.on('message', (data, isBinary) => {
-        if (!connections.has(connectionId)) {
+        if (!connections.has(connection.id)) {
           return;
         }
         if (isBinary) {
-          publish(pubsub, { _tag: 'MessageReceived', connectionId, bytes: rawBytes(data) });
+          publish(pubsub, { _tag: 'MessageReceived', connectionId: connection.id, bytes: rawBytes(data) });
           return;
         }
         const text = typeof data === 'string' ? data : rawBytes(data);
-        handleControl(connectionId, websocket, typeof text === 'string' ? text : new TextDecoder().decode(text));
+        handleControl(connection.id, typeof text === 'string' ? text : new TextDecoder().decode(text));
       });
       websocket.on('close', () => {
-        dropConnection(connectionId);
+        dropConnection(connection.id);
       });
     });
   };
@@ -255,9 +582,9 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
         }
         started = false;
         for (const connectionId of [...connections.keys()]) {
-          const websocket = connections.get(connectionId);
+          const connection = connections.get(connectionId);
           dropConnection(connectionId);
-          websocket?.close();
+          connection?.close();
         }
         websocketServer?.close();
         websocketServer = undefined;
@@ -265,20 +592,17 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
       }),
     send: (connectionId, bytes) =>
       Effect.suspend(() => {
-        const websocket = connections.get(connectionId);
-        if (websocket === undefined) {
+        const connection = connections.get(connectionId);
+        if (connection === undefined) {
           return Effect.fail(new UnknownConnectionError({ connectionId }));
         }
-        sendBytes(websocket, bytes);
+        connection.sendApp(bytes);
         return Effect.void;
       }),
     broadcast: (roomId, bytes) =>
       Effect.sync(() => {
         for (const memberId of rooms.members(roomId)) {
-          const websocket = connections.get(memberId);
-          if (websocket !== undefined) {
-            sendBytes(websocket, bytes);
-          }
+          connections.get(memberId)?.sendApp(bytes);
         }
       }),
   };
