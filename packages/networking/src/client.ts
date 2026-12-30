@@ -1,4 +1,5 @@
 import { Effect, PubSub, Schema, Stream } from 'effect';
+import { createMesh, defaultIceServers, defaultP2pMessageBytes, defaultPeerQueueBytes, type Mesh } from './client/mesh';
 import {
   appKind,
   type BatchMessage,
@@ -8,7 +9,7 @@ import {
   encodeBatch,
   encodeControlMessage,
 } from './shared/batch';
-import { copyBytes, encodeControl, parseControl } from './shared/control';
+import { copyBytes, encodeControl, parseControl, type SignalControl } from './shared/control';
 import { resolveLimits } from './shared/limits';
 import { normalizePath } from './shared/path';
 import { resolveTimers } from './shared/timers';
@@ -23,8 +24,12 @@ export class JoinRefusedError extends Schema.TaggedError<JoinRefusedError>()('Jo
 
 export class NotConnectedError extends Schema.TaggedError<NotConnectedError>()('NotConnectedError', {}) {}
 
+export class PeerUnavailableError extends Schema.TaggedError<PeerUnavailableError>()('PeerUnavailableError', {
+  connectionId: Schema.String,
+}) {}
+
 export class MessageTooLargeError extends Schema.TaggedError<MessageTooLargeError>()('MessageTooLargeError', {
-  size: Schema.Number,
+  byteLength: Schema.Number,
   limit: Schema.Number,
 }) {}
 
@@ -53,7 +58,31 @@ export type RoomRejoinRefused = {
   readonly roomId: string;
 };
 
-export type NetworkingClientEvent = Connected | Disconnected | RosterChanged | MessageReceived | RoomRejoinRefused;
+export type PeerOpened = {
+  readonly _tag: 'PeerOpened';
+  readonly connectionId: string;
+};
+
+export type PeerLost = {
+  readonly _tag: 'PeerLost';
+  readonly connectionId: string;
+};
+
+export type PeerMessageReceived = {
+  readonly _tag: 'PeerMessageReceived';
+  readonly connectionId: string;
+  readonly bytes: Uint8Array;
+};
+
+export type NetworkingClientEvent =
+  | Connected
+  | Disconnected
+  | RosterChanged
+  | MessageReceived
+  | RoomRejoinRefused
+  | PeerOpened
+  | PeerLost
+  | PeerMessageReceived;
 
 export type NetworkingTimers = {
   readonly pingIntervalMs?: number;
@@ -68,12 +97,15 @@ export type NetworkingTimers = {
 export type NetworkingLimits = {
   readonly messageBytes?: number;
   readonly queueBytes?: number;
+  readonly p2pMessageBytes?: number;
+  readonly peerQueueBytes?: number;
 };
 
 export type NetworkingClientOptions = {
   readonly url: string;
   readonly path?: string;
   readonly sendCookies?: boolean;
+  readonly iceServers?: ReadonlyArray<RTCIceServer>;
   readonly timers?: NetworkingTimers;
   readonly limits?: NetworkingLimits;
 };
@@ -85,6 +117,10 @@ export type NetworkingClient = {
   join: (roomId: string) => Effect.Effect<void, JoinRefusedError | NotConnectedError>;
   leave: (roomId: string) => Effect.Effect<void, NotConnectedError>;
   send: (bytes: Uint8Array) => Effect.Effect<void, NotConnectedError | MessageTooLargeError>;
+  sendToPeer: (
+    connectionId: string,
+    bytes: Uint8Array,
+  ) => Effect.Effect<void, NotConnectedError | PeerUnavailableError | MessageTooLargeError>;
 };
 
 type PendingJoin = {
@@ -147,7 +183,17 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
   const credentials: RequestCredentials = options.sendCookies === true ? 'include' : 'omit';
   const timers = resolveTimers(options.timers);
   const limits = resolveLimits(options.limits);
+  const iceServers = options.iceServers ?? defaultIceServers;
+  const p2pMessageBytes =
+    typeof options.limits?.p2pMessageBytes === 'number' && options.limits.p2pMessageBytes >= 0
+      ? options.limits.p2pMessageBytes
+      : defaultP2pMessageBytes;
+  const peerQueueBytes =
+    typeof options.limits?.peerQueueBytes === 'number' && options.limits.peerQueueBytes >= 0
+      ? options.limits.peerQueueBytes
+      : defaultPeerQueueBytes;
   const pubsub = Effect.runSync(PubSub.unbounded<NetworkingClientEvent>());
+  const pendingSignals = new Map<string, Array<SignalControl>>();
 
   let closed = false;
   let everConnected = false;
@@ -165,6 +211,83 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
   const desiredRooms = new Set<string>();
   const rejoiningRooms = new Set<string>();
   const pendingJoins = new Map<string, Array<PendingJoin>>();
+
+  const sharesRoomWith = (peerId: string): boolean => {
+    for (const members of rooms.values()) {
+      if (members.has(peerId)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const meshPeers = (): Array<string> => {
+    const ids = new Set<string>();
+    for (const members of rooms.values()) {
+      for (const id of members) {
+        if (id !== connectionId) {
+          ids.add(id);
+        }
+      }
+    }
+    return [...ids];
+  };
+
+  const mesh: Mesh = createMesh({
+    iceServers,
+    p2pMessageBytes,
+    peerQueueBytes,
+    sendSignal: (to, signal) => {
+      transport?.sendControl(
+        encodeControl({
+          type: 'signal',
+          to,
+          attempt: signal.attempt,
+          kind: signal.kind,
+          sdp: signal.sdp,
+          candidate: signal.candidate,
+        }),
+      );
+    },
+    onPeerOpened: (peerId) => {
+      publish(pubsub, { _tag: 'PeerOpened', connectionId: peerId });
+    },
+    onPeerLost: (peerId) => {
+      publish(pubsub, { _tag: 'PeerLost', connectionId: peerId });
+    },
+    onPeerMessage: (peerId, bytes) => {
+      publish(pubsub, { _tag: 'PeerMessageReceived', connectionId: peerId, bytes });
+    },
+  });
+
+  const flushPendingSignals = (peerId: string): void => {
+    const pending = pendingSignals.get(peerId);
+    if (pending === undefined) {
+      return;
+    }
+    pendingSignals.delete(peerId);
+    for (const signal of pending) {
+      mesh.handleSignal(peerId, {
+        attempt: signal.attempt,
+        kind: signal.kind,
+        sdp: signal.sdp,
+        candidate: signal.candidate,
+      });
+    }
+  };
+
+  const syncMesh = (): void => {
+    mesh.setLocalId(connectionId);
+    if (connectionId === undefined) {
+      mesh.reset();
+      pendingSignals.clear();
+      return;
+    }
+    mesh.syncPeers(meshPeers());
+    for (const peerId of meshPeers()) {
+      flushPendingSignals(peerId);
+    }
+  };
 
   const emitRoster = (roomId: string): void => {
     const connectionIds = rosterSet(rooms.get(roomId) ?? []);
@@ -195,6 +318,8 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
     transport = undefined;
     rooms.clear();
     rejoiningRooms.clear();
+    pendingSignals.clear();
+    mesh.reset();
     failPendingJoins(new NotConnectedError());
   };
 
@@ -212,6 +337,7 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
         desiredRooms.add(message.roomId);
         rejoiningRooms.delete(message.roomId);
         settleJoins(message.roomId, 'ok');
+        syncMesh();
         return undefined;
       }
       case 'memberJoined': {
@@ -219,6 +345,7 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
         members.add(message.connectionId);
         rooms.set(message.roomId, members);
         emitRoster(message.roomId);
+        syncMesh();
         return undefined;
       }
       case 'memberLeft': {
@@ -226,7 +353,27 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
         if (members !== undefined) {
           members.delete(message.connectionId);
           emitRoster(message.roomId);
+          syncMesh();
         }
+        return undefined;
+      }
+      case 'signal': {
+        const from = message.from;
+        if (from === undefined) {
+          return undefined;
+        }
+        if (!sharesRoomWith(from)) {
+          const pending = pendingSignals.get(from) ?? [];
+          pending.push(message);
+          pendingSignals.set(from, pending);
+          return undefined;
+        }
+        mesh.handleSignal(from, {
+          attempt: message.attempt,
+          kind: message.kind,
+          sdp: message.sdp,
+          candidate: message.candidate,
+        });
         return undefined;
       }
       case 'joinRefused':
@@ -589,6 +736,7 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
             return;
           }
           markConnected();
+          mesh.setLocalId(connectionId);
           publish(pubsub, { _tag: 'Connected', connectionId });
           rejoinRooms();
           dropPreviousConnection();
@@ -662,6 +810,7 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
             throw new ConnectError({ reason: 'failed' });
           }
           markConnected();
+          mesh.setLocalId(connectionId);
           publish(pubsub, { _tag: 'Connected', connectionId });
         },
         catch: (error) => (error instanceof ConnectError ? error : new ConnectError({ reason: 'failed' })),
@@ -673,6 +822,7 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
         const hadConnection = connectionId !== undefined;
         const current = transport;
         dropLocal();
+        mesh.closeAll();
         current?.close();
         if (hadConnection) {
           publish(pubsub, { _tag: 'Disconnected' });
@@ -707,6 +857,7 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
         rooms.delete(roomId);
         desiredRooms.delete(roomId);
         rejoiningRooms.delete(roomId);
+        syncMesh();
         return Effect.void;
       }),
     send: (bytes): Effect.Effect<void, NotConnectedError | MessageTooLargeError> =>
@@ -716,9 +867,23 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
           return Effect.fail(new NotConnectedError());
         }
         if (bytes.byteLength > limits.messageBytes) {
-          return Effect.fail(new MessageTooLargeError({ size: bytes.byteLength, limit: limits.messageBytes }));
+          return Effect.fail(new MessageTooLargeError({ byteLength: bytes.byteLength, limit: limits.messageBytes }));
         }
         current.sendApp(bytes);
+        return Effect.void;
+      }),
+    sendToPeer: (peerId, bytes) =>
+      Effect.suspend((): Effect.Effect<void, NotConnectedError | PeerUnavailableError | MessageTooLargeError> => {
+        if (requireTransport() === undefined) {
+          return Effect.fail(new NotConnectedError());
+        }
+        const result = mesh.send(peerId, bytes);
+        if (result === 'too-large') {
+          return Effect.fail(new MessageTooLargeError({ byteLength: bytes.byteLength, limit: p2pMessageBytes }));
+        }
+        if (result === 'unavailable') {
+          return Effect.fail(new PeerUnavailableError({ connectionId: peerId }));
+        }
         return Effect.void;
       }),
   };

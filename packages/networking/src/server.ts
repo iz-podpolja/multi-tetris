@@ -24,7 +24,7 @@ export class UnknownConnectionError extends Schema.TaggedError<UnknownConnection
 }) {}
 
 export class MessageTooLargeError extends Schema.TaggedError<MessageTooLargeError>()('MessageTooLargeError', {
-  size: Schema.Number,
+  byteLength: Schema.Number,
   limit: Schema.Number,
 }) {}
 
@@ -218,6 +218,15 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
   let previousUpgradeListeners: Array<UpgradeListener> = [];
   let websocketServer: WebSocketServer | undefined;
 
+  const shareRoom = (left: string, right: string): boolean => {
+    for (const roomId of rooms.roomsOf(left)) {
+      if (rooms.members(roomId).includes(right)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   const notifyRoom = (
     roomId: string,
     except: string | undefined,
@@ -304,6 +313,24 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
       }
       previous.close();
       dropConnection(message.connectionId);
+      return;
+    }
+    if (message.type === 'signal') {
+      const targetId = message.to;
+      if (targetId === undefined || targetId === connectionId) {
+        return;
+      }
+      if (!shareRoom(connectionId, targetId)) {
+        return;
+      }
+      connections.get(targetId)?.sendControl({
+        type: 'signal',
+        from: connectionId,
+        attempt: message.attempt,
+        kind: message.kind,
+        sdp: message.sdp,
+        candidate: message.candidate,
+      });
     }
   };
 
@@ -768,7 +795,7 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
     send: (connectionId, bytes): Effect.Effect<void, UnknownConnectionError | MessageTooLargeError> =>
       Effect.suspend((): Effect.Effect<void, UnknownConnectionError | MessageTooLargeError> => {
         if (bytes.byteLength > limits.messageBytes) {
-          return Effect.fail(new MessageTooLargeError({ size: bytes.byteLength, limit: limits.messageBytes }));
+          return Effect.fail(new MessageTooLargeError({ byteLength: bytes.byteLength, limit: limits.messageBytes }));
         }
         const connection = connections.get(connectionId);
         if (connection === undefined) {
@@ -780,7 +807,7 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
     broadcast: (roomId, bytes): Effect.Effect<void, MessageTooLargeError> =>
       Effect.suspend((): Effect.Effect<void, MessageTooLargeError> => {
         if (bytes.byteLength > limits.messageBytes) {
-          return Effect.fail(new MessageTooLargeError({ size: bytes.byteLength, limit: limits.messageBytes }));
+          return Effect.fail(new MessageTooLargeError({ byteLength: bytes.byteLength, limit: limits.messageBytes }));
         }
         for (const memberId of rooms.members(roomId)) {
           connections.get(memberId)?.sendApp(bytes);
