@@ -1,10 +1,12 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { Server as HttpServer, IncomingMessage, ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
-import { Effect, PubSub, Schema, Stream } from 'effect';
+import { Effect, Exit, PubSub, Schema, Stream } from 'effect';
 import { type RawData, type WebSocket, WebSocketServer } from 'ws';
+import { AdapterError } from './server/adapter-error';
+import { createMemoryBus, type NetworkingBus, type NetworkingBusPayload } from './server/bus';
 import { defaultCheckOrigin, headerValue } from './server/origin';
-import { createRoomRegistry } from './server/rooms';
+import { createMemoryStore, type NetworkingStore } from './server/store';
 import {
   appKind,
   type BatchMessage,
@@ -27,6 +29,20 @@ export class MessageTooLargeError extends Schema.TaggedError<MessageTooLargeErro
   byteLength: Schema.Number,
   limit: Schema.Number,
 }) {}
+
+export {
+  createMemoryBus,
+  type NetworkingBus,
+  type NetworkingBusMessage,
+  type NetworkingBusPayload,
+} from './server/bus';
+export {
+  createMemoryStore,
+  type LeftRoom,
+  type NetworkingStore,
+  type StoreConnection,
+} from './server/store';
+export { AdapterError };
 
 export type CheckOrigin = (origin: string | undefined, host: string | undefined) => boolean;
 
@@ -58,6 +74,8 @@ export type NetworkingTimers = {
   readonly reconnectInitialMaxMs?: number;
   readonly reconnectMaxDelayMs?: number;
   readonly reconnectStableMs?: number;
+  readonly leaseRenewMs?: number;
+  readonly leaseExpireMs?: number;
 };
 
 export type NetworkingLimits = {
@@ -72,14 +90,19 @@ export type NetworkingServerOptions = {
   readonly checkOrigin?: CheckOrigin;
   readonly timers?: NetworkingTimers;
   readonly limits?: NetworkingLimits;
+  readonly store?: NetworkingStore;
+  readonly bus?: NetworkingBus;
 };
 
 export type NetworkingServer = {
   readonly events: Stream.Stream<NetworkingServerEvent>;
-  start: () => Effect.Effect<void>;
-  stop: () => Effect.Effect<void>;
-  send: (connectionId: string, bytes: Uint8Array) => Effect.Effect<void, UnknownConnectionError | MessageTooLargeError>;
-  broadcast: (roomId: string, bytes: Uint8Array) => Effect.Effect<void, MessageTooLargeError>;
+  start: () => Effect.Effect<void, AdapterError>;
+  stop: () => Effect.Effect<void, AdapterError>;
+  send: (
+    connectionId: string,
+    bytes: Uint8Array,
+  ) => Effect.Effect<void, UnknownConnectionError | MessageTooLargeError | AdapterError>;
+  broadcast: (roomId: string, bytes: Uint8Array) => Effect.Effect<void, MessageTooLargeError | AdapterError>;
 };
 
 type RequestListener = (req: IncomingMessage, res: ServerResponse) => void;
@@ -211,40 +234,111 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
   const pubsub = Effect.runSync(PubSub.unbounded<NetworkingServerEvent>());
   const connections = new Map<string, LiveConnection>();
   const polling = new Map<string, PollingState>();
-  const rooms = createRoomRegistry();
+  const store = options.store ?? createMemoryStore();
+  const bus = options.bus ?? createMemoryBus();
+  const processId = randomUUID();
+  const controlQueues = new Map<string, Promise<void>>();
 
   let started = false;
+  let attached = false;
   let previousRequestListeners: Array<RequestListener> = [];
   let previousUpgradeListeners: Array<UpgradeListener> = [];
   let websocketServer: WebSocketServer | undefined;
+  let unsubscribeBus: (() => void) | undefined;
+  let leaseTimer: ReturnType<typeof setInterval> | undefined;
 
-  const shareRoom = (left: string, right: string): boolean => {
-    for (const roomId of rooms.roomsOf(left)) {
-      if (rooms.members(roomId).includes(right)) {
+  const runAdapter = <A>(effect: Effect.Effect<A, AdapterError>): Promise<A> => {
+    const exit = Effect.runSyncExit(effect);
+    if (Exit.isSuccess(exit)) {
+      return Promise.resolve(exit.value);
+    }
+    return Effect.runPromise(effect);
+  };
+
+  const runAdapterNow = <A>(effect: Effect.Effect<A, AdapterError>): A | Promise<A> => {
+    const exit = Effect.runSyncExit(effect);
+    if (Exit.isSuccess(exit)) {
+      return exit.value;
+    }
+    return Effect.runPromise(effect);
+  };
+
+  const settleAdapter = async <A>(value: A | Promise<A>): Promise<A> => value;
+
+  const shareRoom = async (left: string, right: string): Promise<boolean> => {
+    const leftRooms = await runAdapter(store.roomsOf(left));
+    for (const roomId of leftRooms) {
+      const members = await runAdapter(store.members(roomId));
+      if (members.includes(right)) {
         return true;
       }
     }
     return false;
   };
 
-  const notifyRoom = (
-    roomId: string,
-    except: string | undefined,
-    message: Parameters<typeof encodeControl>[0],
-  ): void => {
-    for (const memberId of rooms.members(roomId)) {
-      if (memberId === except) {
-        continue;
-      }
-      connections.get(memberId)?.sendControl(message);
+  const publishToOwner = async (connectionId: string, payload: NetworkingBusPayload): Promise<void> => {
+    const owner = await runAdapter(store.processOf(connectionId));
+    if (owner === undefined || owner === processId) {
+      return;
+    }
+    await runAdapter(bus.publish({ processId: owner, payload }));
+  };
+
+  const deliverControl = async (connectionId: string, message: Parameters<typeof encodeControl>[0]): Promise<void> => {
+    const local = connections.get(connectionId);
+    if (local !== undefined) {
+      local.sendControl(message);
+      return;
+    }
+    if (message.type === 'memberJoined') {
+      await publishToOwner(connectionId, {
+        _tag: 'MemberJoined',
+        connectionId,
+        roomId: message.roomId,
+        memberId: message.connectionId,
+      });
+      return;
+    }
+    if (message.type === 'memberLeft') {
+      await publishToOwner(connectionId, {
+        _tag: 'MemberLeft',
+        connectionId,
+        roomId: message.roomId,
+        memberId: message.connectionId,
+      });
+      return;
+    }
+    if (message.type === 'signal') {
+      await publishToOwner(connectionId, {
+        _tag: 'Signal',
+        connectionId,
+        from: message.from ?? '',
+        attempt: message.attempt,
+        kind: message.kind,
+        sdp: message.sdp,
+        candidate: message.candidate,
+      });
     }
   };
 
-  const dropConnection = (connectionId: string): void => {
-    if (!connections.has(connectionId)) {
-      return;
+  const notifyRoom = async (
+    roomId: string,
+    except: string | undefined,
+    message: Parameters<typeof encodeControl>[0],
+  ): Promise<void> => {
+    const members = await settleAdapter(runAdapterNow(store.members(roomId)));
+    for (const memberId of members) {
+      if (memberId === except) {
+        continue;
+      }
+      await deliverControl(memberId, message);
     }
-    const left = rooms.leaveAll(connectionId);
+  };
+
+  const dropLocal = (connectionId: string): LiveConnection | undefined => {
+    if (!connections.has(connectionId)) {
+      return undefined;
+    }
     const state = polling.get(connectionId);
     if (state !== undefined) {
       if (state.holdTimer !== undefined) {
@@ -260,14 +354,99 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
     }
     const live = connections.get(connectionId);
     connections.delete(connectionId);
+    controlQueues.delete(connectionId);
     live?.stopWatching();
-    for (const room of left) {
-      notifyRoom(room.roomId, undefined, { type: 'memberLeft', roomId: room.roomId, connectionId });
+    return live;
+  };
+
+  const dropConnection = async (connectionId: string): Promise<void> => {
+    if (!connections.has(connectionId)) {
+      return;
+    }
+    dropLocal(connectionId);
+    try {
+      const roomsLeft = await settleAdapter(runAdapterNow(store.leaveAllRooms(connectionId)));
+      await settleAdapter(runAdapterNow(store.removeConnection(connectionId)));
+      for (const room of roomsLeft) {
+        void notifyRoom(room.roomId, undefined, { type: 'memberLeft', roomId: room.roomId, connectionId });
+      }
+    } catch {
+      // Membership cleanup is best-effort after the live link is gone.
     }
     publish(pubsub, { _tag: 'ConnectionClosed', connectionId });
   };
 
-  const handleControl = (connectionId: string, text: string): void => {
+  const reapProcess = async (expiredProcessId: string): Promise<void> => {
+    const ids = await runAdapter(store.connectionsOf(expiredProcessId));
+    for (const connectionId of ids) {
+      const roomsLeft = await runAdapter(store.leaveAllRooms(connectionId));
+      await runAdapter(store.removeConnection(connectionId));
+      for (const room of roomsLeft) {
+        await notifyRoom(room.roomId, undefined, { type: 'memberLeft', roomId: room.roomId, connectionId });
+      }
+    }
+    await runAdapter(store.releaseLease(expiredProcessId));
+  };
+
+  const renewAndReap = async (): Promise<void> => {
+    await runAdapter(store.renewLease(processId, timers.leaseExpireMs));
+    const expired = await runAdapter(store.expiredProcesses());
+    for (const expiredProcessId of expired) {
+      if (expiredProcessId === processId) {
+        continue;
+      }
+      await reapProcess(expiredProcessId);
+    }
+  };
+
+  const handleBusPayload = (payload: NetworkingBusPayload): void => {
+    if (payload._tag === 'Unicast') {
+      connections.get(payload.connectionId)?.sendApp(copyBytes(payload.bytes));
+      return;
+    }
+    if (payload._tag === 'Broadcast') {
+      const bytes = copyBytes(payload.bytes);
+      for (const connectionId of payload.connectionIds) {
+        connections.get(connectionId)?.sendApp(bytes);
+      }
+      return;
+    }
+    if (payload._tag === 'MemberJoined') {
+      connections.get(payload.connectionId)?.sendControl({
+        type: 'memberJoined',
+        roomId: payload.roomId,
+        connectionId: payload.memberId,
+      });
+      return;
+    }
+    if (payload._tag === 'MemberLeft') {
+      connections.get(payload.connectionId)?.sendControl({
+        type: 'memberLeft',
+        roomId: payload.roomId,
+        connectionId: payload.memberId,
+      });
+      return;
+    }
+    if (payload._tag === 'Signal') {
+      connections.get(payload.connectionId)?.sendControl({
+        type: 'signal',
+        from: payload.from,
+        attempt: payload.attempt,
+        kind: payload.kind,
+        sdp: payload.sdp,
+        candidate: payload.candidate,
+      });
+      return;
+    }
+    const previous = connections.get(payload.connectionId);
+    if (previous === undefined || !secretsMatch(previous.secret, payload.secret)) {
+      return;
+    }
+    previous.close();
+    void dropConnection(payload.connectionId);
+  };
+
+  const handleControl = async (connectionId: string, text: string): Promise<void> => {
     const connection = connections.get(connectionId);
     if (connection === undefined) {
       return;
@@ -287,20 +466,28 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
         connection.sendControl({ type: 'joinRefused', roomId: message.roomId });
         return;
       }
-      const members = rooms.join(connectionId, message.roomId);
-      connection.sendControl({ type: 'roster', roomId: message.roomId, connectionIds: members });
-      notifyRoom(message.roomId, connectionId, {
-        type: 'memberJoined',
-        roomId: message.roomId,
-        connectionId,
-      });
+      try {
+        const members = await settleAdapter(runAdapterNow(store.joinRoom(connectionId, message.roomId)));
+        connection.sendControl({ type: 'roster', roomId: message.roomId, connectionIds: members });
+        void notifyRoom(message.roomId, connectionId, {
+          type: 'memberJoined',
+          roomId: message.roomId,
+          connectionId,
+        });
+      } catch {
+        connection.sendControl({ type: 'joinRefused', roomId: message.roomId });
+      }
       return;
     }
     if (message.type === 'leave') {
-      if (!rooms.leave(connectionId, message.roomId)) {
+      try {
+        if (!(await settleAdapter(runAdapterNow(store.leaveRoom(connectionId, message.roomId))))) {
+          return;
+        }
+        void notifyRoom(message.roomId, undefined, { type: 'memberLeft', roomId: message.roomId, connectionId });
+      } catch {
         return;
       }
-      notifyRoom(message.roomId, undefined, { type: 'memberLeft', roomId: message.roomId, connectionId });
       return;
     }
     if (message.type === 'dropPrevious') {
@@ -308,11 +495,23 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
         return;
       }
       const previous = connections.get(message.connectionId);
-      if (previous === undefined || !secretsMatch(previous.secret, message.secret)) {
+      if (previous !== undefined) {
+        if (!secretsMatch(previous.secret, message.secret)) {
+          return;
+        }
+        previous.close();
+        await dropConnection(message.connectionId);
         return;
       }
-      previous.close();
-      dropConnection(message.connectionId);
+      try {
+        await publishToOwner(message.connectionId, {
+          _tag: 'Drop',
+          connectionId: message.connectionId,
+          secret: message.secret,
+        });
+      } catch {
+        return;
+      }
       return;
     }
     if (message.type === 'signal') {
@@ -320,18 +519,39 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
       if (targetId === undefined || targetId === connectionId) {
         return;
       }
-      if (!shareRoom(connectionId, targetId)) {
+      try {
+        if (!(await shareRoom(connectionId, targetId))) {
+          return;
+        }
+        await deliverControl(targetId, {
+          type: 'signal',
+          from: connectionId,
+          attempt: message.attempt,
+          kind: message.kind,
+          sdp: message.sdp,
+          candidate: message.candidate,
+        });
+      } catch {
         return;
       }
-      connections.get(targetId)?.sendControl({
-        type: 'signal',
-        from: connectionId,
-        attempt: message.attempt,
-        kind: message.kind,
-        sdp: message.sdp,
-        candidate: message.candidate,
-      });
     }
+  };
+
+  const enqueueControl = (connectionId: string, text: string): void => {
+    const previous = controlQueues.get(connectionId);
+    const next =
+      previous === undefined
+        ? handleControl(connectionId, text)
+        : previous.then(
+            () => handleControl(connectionId, text),
+            () => handleControl(connectionId, text),
+          );
+    controlQueues.set(connectionId, next);
+    void next.finally(() => {
+      if (controlQueues.get(connectionId) === next) {
+        controlQueues.delete(connectionId);
+      }
+    });
   };
 
   const flushPoll = (connectionId: string, origin: string | undefined): void => {
@@ -369,7 +589,7 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
       clearTimeout(state.disconnectTimer);
     }
     state.disconnectTimer = setTimeout(() => {
-      dropConnection(connectionId);
+      void dropConnection(connectionId);
     }, timers.disconnectLimitMs);
   };
 
@@ -424,7 +644,7 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
       return false;
     }
     close();
-    dropConnection(connectionId);
+    void dropConnection(connectionId);
     return true;
   };
 
@@ -452,7 +672,7 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
           clearTimeout(silenceTimer);
         }
         silenceTimer = setTimeout(() => {
-          dropConnection(id);
+          void dropConnection(id);
           websocket.close();
         }, timers.disconnectLimitMs);
       };
@@ -508,7 +728,7 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
         queuePolling(id, encodeAppMessage(copyBytes(bytes)));
       },
       close: () => {
-        dropConnection(id);
+        void dropConnection(id);
       },
       touch: () => {
         if (state.held !== undefined) {
@@ -576,6 +796,13 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
     if (suffix === '' || suffix === '/') {
       await readBody(req);
       const connection = openConnection('polling');
+      try {
+        await runAdapter(store.addConnection({ connectionId: connection.id, processId }));
+      } catch {
+        dropLocal(connection.id);
+        writeEmpty(res, 500, corsOrigin);
+        return;
+      }
       publish(pubsub, { _tag: 'ConnectionOpened', connectionId: connection.id });
       writeJson(
         res,
@@ -596,7 +823,7 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
     if (suffix === '/close') {
       await readBody(req);
       writeEmpty(res, 204, corsOrigin);
-      dropConnection(auth.connection.id);
+      await dropConnection(auth.connection.id);
       return;
     }
 
@@ -615,11 +842,11 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
         auth.state.lastClientSeq = batch.seq;
         for (const message of batch.messages) {
           if (message.kind === controlKind) {
-            handleControl(auth.connection.id, new TextDecoder().decode(message.bytes));
+            await handleControl(auth.connection.id, new TextDecoder().decode(message.bytes));
           } else if (message.kind === appKind) {
             if (message.bytes.byteLength > limits.messageBytes) {
               writeEmpty(res, 400, corsOrigin);
-              dropConnection(auth.connection.id);
+              await dropConnection(auth.connection.id);
               return;
             }
             publish(pubsub, {
@@ -718,37 +945,50 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
 
     wss.handleUpgrade(req, socket, head, (websocket) => {
       const connection = openConnection('websocket', websocket, socket);
-      publish(pubsub, { _tag: 'ConnectionOpened', connectionId: connection.id });
-      sendControl(websocket, { type: 'connected', connectionId: connection.id, secret: connection.secret });
-      websocket.on('message', (data, isBinary) => {
-        if (!connections.has(connection.id)) {
+      void (async () => {
+        try {
+          await runAdapter(store.addConnection({ connectionId: connection.id, processId }));
+        } catch {
+          websocket.close();
+          dropLocal(connection.id);
           return;
         }
-        connection.touch();
-        if (isBinary) {
-          const bytes = rawBytes(data);
-          if (bytes.byteLength > limits.messageBytes) {
-            websocket.close();
-            dropConnection(connection.id);
+        publish(pubsub, { _tag: 'ConnectionOpened', connectionId: connection.id });
+        sendControl(websocket, { type: 'connected', connectionId: connection.id, secret: connection.secret });
+        websocket.on('message', (data, isBinary) => {
+          if (!connections.has(connection.id)) {
             return;
           }
-          publish(pubsub, { _tag: 'MessageReceived', connectionId: connection.id, bytes });
-          return;
-        }
-        const text = typeof data === 'string' ? data : rawBytes(data);
-        handleControl(connection.id, typeof text === 'string' ? text : new TextDecoder().decode(text));
-      });
-      websocket.on('error', () => {
-        websocket.close();
-        dropConnection(connection.id);
-      });
-      websocket.on('close', () => {
-        dropConnection(connection.id);
-      });
+          connection.touch();
+          if (isBinary) {
+            const bytes = rawBytes(data);
+            if (bytes.byteLength > limits.messageBytes) {
+              websocket.close();
+              void dropConnection(connection.id);
+              return;
+            }
+            publish(pubsub, { _tag: 'MessageReceived', connectionId: connection.id, bytes });
+            return;
+          }
+          const text = typeof data === 'string' ? data : rawBytes(data);
+          enqueueControl(connection.id, typeof text === 'string' ? text : new TextDecoder().decode(text));
+        });
+        websocket.on('error', () => {
+          websocket.close();
+          void dropConnection(connection.id);
+        });
+        websocket.on('close', () => {
+          void dropConnection(connection.id);
+        });
+      })();
     });
   };
 
   const detach = (): void => {
+    if (!attached) {
+      return;
+    }
+    attached = false;
     options.httpServer.removeListener('request', onRequest);
     options.httpServer.removeListener('upgrade', onUpgrade);
     for (const listener of previousRequestListeners) {
@@ -764,55 +1004,140 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
   return {
     events: Stream.fromPubSub(pubsub),
     start: () =>
-      Effect.sync(() => {
-        if (started) {
-          return;
-        }
-        started = true;
-        websocketServer = new WebSocketServer({ noServer: true, maxPayload: limits.messageBytes });
-        previousRequestListeners = options.httpServer.listeners('request') as Array<RequestListener>;
-        previousUpgradeListeners = options.httpServer.listeners('upgrade') as Array<UpgradeListener>;
-        options.httpServer.removeAllListeners('request');
-        options.httpServer.removeAllListeners('upgrade');
-        options.httpServer.on('request', onRequest);
-        options.httpServer.on('upgrade', onUpgrade);
+      Effect.tryPromise({
+        try: async () => {
+          if (started) {
+            return;
+          }
+          started = true;
+          websocketServer = new WebSocketServer({ noServer: true, maxPayload: limits.messageBytes });
+          previousRequestListeners = options.httpServer.listeners('request') as Array<RequestListener>;
+          previousUpgradeListeners = options.httpServer.listeners('upgrade') as Array<UpgradeListener>;
+          options.httpServer.removeAllListeners('request');
+          options.httpServer.removeAllListeners('upgrade');
+          options.httpServer.on('request', onRequest);
+          options.httpServer.on('upgrade', onUpgrade);
+          attached = true;
+          unsubscribeBus = await runAdapter(bus.subscribe(processId, handleBusPayload));
+          await renewAndReap();
+          leaseTimer = setInterval(() => {
+            void renewAndReap();
+          }, timers.leaseRenewMs);
+          leaseTimer.unref();
+        },
+        catch: (error) => {
+          started = false;
+          if (leaseTimer !== undefined) {
+            clearInterval(leaseTimer);
+            leaseTimer = undefined;
+          }
+          unsubscribeBus?.();
+          unsubscribeBus = undefined;
+          websocketServer?.close();
+          websocketServer = undefined;
+          detach();
+          return error instanceof AdapterError ? error : new AdapterError({ adapter: 'store', reason: 'start failed' });
+        },
       }),
     stop: () =>
-      Effect.sync(() => {
-        if (!started) {
-          return;
-        }
-        started = false;
-        for (const connectionId of [...connections.keys()]) {
-          const connection = connections.get(connectionId);
-          dropConnection(connectionId);
-          connection?.close();
-        }
-        websocketServer?.close();
-        websocketServer = undefined;
-        detach();
+      Effect.tryPromise({
+        try: async () => {
+          if (!started) {
+            return;
+          }
+          started = false;
+          if (leaseTimer !== undefined) {
+            clearInterval(leaseTimer);
+            leaseTimer = undefined;
+          }
+          unsubscribeBus?.();
+          unsubscribeBus = undefined;
+          for (const connectionId of [...connections.keys()]) {
+            const connection = connections.get(connectionId);
+            await dropConnection(connectionId);
+            connection?.close();
+          }
+          await runAdapter(store.releaseLease(processId));
+          websocketServer?.close();
+          websocketServer = undefined;
+          detach();
+        },
+        catch: (error) =>
+          error instanceof AdapterError ? error : new AdapterError({ adapter: 'store', reason: 'stop failed' }),
       }),
-    send: (connectionId, bytes): Effect.Effect<void, UnknownConnectionError | MessageTooLargeError> =>
-      Effect.suspend((): Effect.Effect<void, UnknownConnectionError | MessageTooLargeError> => {
-        if (bytes.byteLength > limits.messageBytes) {
-          return Effect.fail(new MessageTooLargeError({ byteLength: bytes.byteLength, limit: limits.messageBytes }));
-        }
-        const connection = connections.get(connectionId);
-        if (connection === undefined) {
-          return Effect.fail(new UnknownConnectionError({ connectionId }));
-        }
-        connection.sendApp(bytes);
-        return Effect.void;
+    send: (connectionId, bytes) =>
+      Effect.tryPromise({
+        try: async () => {
+          if (bytes.byteLength > limits.messageBytes) {
+            throw new MessageTooLargeError({ byteLength: bytes.byteLength, limit: limits.messageBytes });
+          }
+          const local = connections.get(connectionId);
+          if (local !== undefined) {
+            local.sendApp(bytes);
+            return;
+          }
+          const owner = await runAdapter(store.processOf(connectionId));
+          if (owner === undefined) {
+            throw new UnknownConnectionError({ connectionId });
+          }
+          if (owner === processId) {
+            throw new UnknownConnectionError({ connectionId });
+          }
+          await runAdapter(
+            bus.publish({
+              processId: owner,
+              payload: { _tag: 'Unicast', connectionId, bytes: copyBytes(bytes) },
+            }),
+          );
+        },
+        catch: (error) => {
+          if (
+            error instanceof UnknownConnectionError ||
+            error instanceof MessageTooLargeError ||
+            error instanceof AdapterError
+          ) {
+            return error;
+          }
+          return new AdapterError({ adapter: 'bus', reason: 'send failed' });
+        },
       }),
-    broadcast: (roomId, bytes): Effect.Effect<void, MessageTooLargeError> =>
-      Effect.suspend((): Effect.Effect<void, MessageTooLargeError> => {
-        if (bytes.byteLength > limits.messageBytes) {
-          return Effect.fail(new MessageTooLargeError({ byteLength: bytes.byteLength, limit: limits.messageBytes }));
-        }
-        for (const memberId of rooms.members(roomId)) {
-          connections.get(memberId)?.sendApp(bytes);
-        }
-        return Effect.void;
+    broadcast: (roomId, bytes) =>
+      Effect.tryPromise({
+        try: async () => {
+          if (bytes.byteLength > limits.messageBytes) {
+            throw new MessageTooLargeError({ byteLength: bytes.byteLength, limit: limits.messageBytes });
+          }
+          const members = await runAdapter(store.members(roomId));
+          const remote = new Map<string, Array<string>>();
+          for (const memberId of members) {
+            const local = connections.get(memberId);
+            if (local !== undefined) {
+              local.sendApp(bytes);
+              continue;
+            }
+            const owner = await runAdapter(store.processOf(memberId));
+            if (owner === undefined || owner === processId) {
+              continue;
+            }
+            const ids = remote.get(owner) ?? [];
+            ids.push(memberId);
+            remote.set(owner, ids);
+          }
+          for (const [owner, connectionIds] of remote) {
+            await runAdapter(
+              bus.publish({
+                processId: owner,
+                payload: { _tag: 'Broadcast', roomId, connectionIds, bytes: copyBytes(bytes) },
+              }),
+            );
+          }
+        },
+        catch: (error) => {
+          if (error instanceof MessageTooLargeError || error instanceof AdapterError) {
+            return error;
+          }
+          return new AdapterError({ adapter: 'bus', reason: 'broadcast failed' });
+        },
       }),
   };
 }
