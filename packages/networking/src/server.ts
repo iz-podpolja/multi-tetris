@@ -15,11 +15,17 @@ import {
   encodeControlMessage,
 } from './shared/batch';
 import { copyBytes, encodeControl, parseControl } from './shared/control';
+import { resolveLimits } from './shared/limits';
 import { isUnderPath, normalizePath, pathnameOf } from './shared/path';
 import { resolveTimers } from './shared/timers';
 
 export class UnknownConnectionError extends Schema.TaggedError<UnknownConnectionError>()('UnknownConnectionError', {
   connectionId: Schema.String,
+}) {}
+
+export class MessageTooLargeError extends Schema.TaggedError<MessageTooLargeError>()('MessageTooLargeError', {
+  size: Schema.Number,
+  limit: Schema.Number,
 }) {}
 
 export type CheckOrigin = (origin: string | undefined, host: string | undefined) => boolean;
@@ -54,20 +60,26 @@ export type NetworkingTimers = {
   readonly reconnectStableMs?: number;
 };
 
+export type NetworkingLimits = {
+  readonly messageBytes?: number;
+  readonly queueBytes?: number;
+};
+
 export type NetworkingServerOptions = {
   readonly httpServer: HttpServer;
   readonly path?: string;
   readonly authorizeJoin: AuthorizeJoin;
   readonly checkOrigin?: CheckOrigin;
   readonly timers?: NetworkingTimers;
+  readonly limits?: NetworkingLimits;
 };
 
 export type NetworkingServer = {
   readonly events: Stream.Stream<NetworkingServerEvent>;
   start: () => Effect.Effect<void>;
   stop: () => Effect.Effect<void>;
-  send: (connectionId: string, bytes: Uint8Array) => Effect.Effect<void, UnknownConnectionError>;
-  broadcast: (roomId: string, bytes: Uint8Array) => Effect.Effect<void>;
+  send: (connectionId: string, bytes: Uint8Array) => Effect.Effect<void, UnknownConnectionError | MessageTooLargeError>;
+  broadcast: (roomId: string, bytes: Uint8Array) => Effect.Effect<void, MessageTooLargeError>;
 };
 
 type RequestListener = (req: IncomingMessage, res: ServerResponse) => void;
@@ -195,6 +207,7 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
   const path = normalizePath(options.path);
   const checkOrigin = options.checkOrigin ?? defaultCheckOrigin;
   const timers = resolveTimers(options.timers);
+  const limits = resolveLimits(options.limits);
   const pubsub = Effect.runSync(PubSub.unbounded<NetworkingServerEvent>());
   const connections = new Map<string, LiveConnection>();
   const polling = new Map<string, PollingState>();
@@ -342,6 +355,17 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
     state.disconnectTimer = undefined;
   };
 
+  const queuedPollingBytes = (state: PollingState): number => {
+    let queued = state.unacked?.bytes.byteLength ?? 0;
+    for (const message of state.outbound) {
+      queued += message.bytes.byteLength;
+    }
+    if (state.held !== undefined) {
+      queued += state.held.writableLength;
+    }
+    return queued;
+  };
+
   const queuePolling = (connectionId: string, message: BatchMessage): void => {
     const state = polling.get(connectionId);
     if (state === undefined) {
@@ -349,18 +373,41 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
     }
     if (state.unacked !== undefined) {
       state.outbound.push(message);
+      closeIfQueueExceeded(connectionId, queuedPollingBytes(state), () => {
+        connections.get(connectionId)?.close();
+      });
       return;
     }
     state.outbound.push(message);
     if (state.held !== undefined) {
       flushPoll(connectionId, undefined);
     }
+    closeIfQueueExceeded(connectionId, queuedPollingBytes(state), () => {
+      connections.get(connectionId)?.close();
+    });
   };
 
-  const openConnection = (kind: 'websocket' | 'polling', websocket?: WebSocket): LiveConnection => {
+  const queuedWebSocketBytes = (websocket: WebSocket, socket: Duplex): number => {
+    const kernel = 'writableLength' in socket && typeof socket.writableLength === 'number' ? socket.writableLength : 0;
+    return Math.max(websocket.bufferedAmount, kernel);
+  };
+
+  const closeIfQueueExceeded = (connectionId: string, queued: number, close: () => void): boolean => {
+    if (queued <= limits.queueBytes) {
+      return false;
+    }
+    close();
+    dropConnection(connectionId);
+    return true;
+  };
+
+  const openConnection = (kind: 'websocket' | 'polling', websocket?: WebSocket, socket?: Duplex): LiveConnection => {
     const id = randomUUID();
     const secret = randomBytes(32).toString('hex');
-    if (kind === 'websocket' && websocket !== undefined) {
+    if (kind === 'websocket' && websocket !== undefined && socket !== undefined) {
+      if ('setSendBufferSize' in socket && typeof socket.setSendBufferSize === 'function') {
+        socket.setSendBufferSize(Math.max(limits.queueBytes, 1));
+      }
       let pingTimer: ReturnType<typeof setInterval> | undefined;
       let silenceTimer: ReturnType<typeof setTimeout> | undefined;
       const stopWatching = (): void => {
@@ -382,14 +429,21 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
           websocket.close();
         }, timers.disconnectLimitMs);
       };
+      const enforceQueue = (): void => {
+        closeIfQueueExceeded(id, queuedWebSocketBytes(websocket, socket), () => {
+          websocket.close();
+        });
+      };
       const connection: LiveConnection = {
         id,
         secret,
         sendControl: (message) => {
           sendControl(websocket, message);
+          enforceQueue();
         },
         sendApp: (bytes) => {
           sendBytes(websocket, bytes);
+          enforceQueue();
         },
         close: () => {
           websocket.close();
@@ -536,6 +590,11 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
           if (message.kind === controlKind) {
             handleControl(auth.connection.id, new TextDecoder().decode(message.bytes));
           } else if (message.kind === appKind) {
+            if (message.bytes.byteLength > limits.messageBytes) {
+              writeEmpty(res, 400, corsOrigin);
+              dropConnection(auth.connection.id);
+              return;
+            }
             publish(pubsub, {
               _tag: 'MessageReceived',
               connectionId: auth.connection.id,
@@ -631,7 +690,7 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
     }
 
     wss.handleUpgrade(req, socket, head, (websocket) => {
-      const connection = openConnection('websocket', websocket);
+      const connection = openConnection('websocket', websocket, socket);
       publish(pubsub, { _tag: 'ConnectionOpened', connectionId: connection.id });
       sendControl(websocket, { type: 'connected', connectionId: connection.id, secret: connection.secret });
       websocket.on('message', (data, isBinary) => {
@@ -640,11 +699,21 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
         }
         connection.touch();
         if (isBinary) {
-          publish(pubsub, { _tag: 'MessageReceived', connectionId: connection.id, bytes: rawBytes(data) });
+          const bytes = rawBytes(data);
+          if (bytes.byteLength > limits.messageBytes) {
+            websocket.close();
+            dropConnection(connection.id);
+            return;
+          }
+          publish(pubsub, { _tag: 'MessageReceived', connectionId: connection.id, bytes });
           return;
         }
         const text = typeof data === 'string' ? data : rawBytes(data);
         handleControl(connection.id, typeof text === 'string' ? text : new TextDecoder().decode(text));
+      });
+      websocket.on('error', () => {
+        websocket.close();
+        dropConnection(connection.id);
       });
       websocket.on('close', () => {
         dropConnection(connection.id);
@@ -673,7 +742,7 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
           return;
         }
         started = true;
-        websocketServer = new WebSocketServer({ noServer: true });
+        websocketServer = new WebSocketServer({ noServer: true, maxPayload: limits.messageBytes });
         previousRequestListeners = options.httpServer.listeners('request') as Array<RequestListener>;
         previousUpgradeListeners = options.httpServer.listeners('upgrade') as Array<UpgradeListener>;
         options.httpServer.removeAllListeners('request');
@@ -696,8 +765,11 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
         websocketServer = undefined;
         detach();
       }),
-    send: (connectionId, bytes) =>
-      Effect.suspend(() => {
+    send: (connectionId, bytes): Effect.Effect<void, UnknownConnectionError | MessageTooLargeError> =>
+      Effect.suspend((): Effect.Effect<void, UnknownConnectionError | MessageTooLargeError> => {
+        if (bytes.byteLength > limits.messageBytes) {
+          return Effect.fail(new MessageTooLargeError({ size: bytes.byteLength, limit: limits.messageBytes }));
+        }
         const connection = connections.get(connectionId);
         if (connection === undefined) {
           return Effect.fail(new UnknownConnectionError({ connectionId }));
@@ -705,11 +777,15 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
         connection.sendApp(bytes);
         return Effect.void;
       }),
-    broadcast: (roomId, bytes) =>
-      Effect.sync(() => {
+    broadcast: (roomId, bytes): Effect.Effect<void, MessageTooLargeError> =>
+      Effect.suspend((): Effect.Effect<void, MessageTooLargeError> => {
+        if (bytes.byteLength > limits.messageBytes) {
+          return Effect.fail(new MessageTooLargeError({ size: bytes.byteLength, limit: limits.messageBytes }));
+        }
         for (const memberId of rooms.members(roomId)) {
           connections.get(memberId)?.sendApp(bytes);
         }
+        return Effect.void;
       }),
   };
 }

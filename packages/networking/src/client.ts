@@ -9,6 +9,7 @@ import {
   encodeControlMessage,
 } from './shared/batch';
 import { copyBytes, encodeControl, parseControl } from './shared/control';
+import { resolveLimits } from './shared/limits';
 import { normalizePath } from './shared/path';
 import { resolveTimers } from './shared/timers';
 
@@ -21,6 +22,11 @@ export class JoinRefusedError extends Schema.TaggedError<JoinRefusedError>()('Jo
 }) {}
 
 export class NotConnectedError extends Schema.TaggedError<NotConnectedError>()('NotConnectedError', {}) {}
+
+export class MessageTooLargeError extends Schema.TaggedError<MessageTooLargeError>()('MessageTooLargeError', {
+  size: Schema.Number,
+  limit: Schema.Number,
+}) {}
 
 export type Connected = {
   readonly _tag: 'Connected';
@@ -59,11 +65,17 @@ export type NetworkingTimers = {
   readonly reconnectStableMs?: number;
 };
 
+export type NetworkingLimits = {
+  readonly messageBytes?: number;
+  readonly queueBytes?: number;
+};
+
 export type NetworkingClientOptions = {
   readonly url: string;
   readonly path?: string;
   readonly sendCookies?: boolean;
   readonly timers?: NetworkingTimers;
+  readonly limits?: NetworkingLimits;
 };
 
 export type NetworkingClient = {
@@ -72,7 +84,7 @@ export type NetworkingClient = {
   close: () => Effect.Effect<void>;
   join: (roomId: string) => Effect.Effect<void, JoinRefusedError | NotConnectedError>;
   leave: (roomId: string) => Effect.Effect<void, NotConnectedError>;
-  send: (bytes: Uint8Array) => Effect.Effect<void, NotConnectedError>;
+  send: (bytes: Uint8Array) => Effect.Effect<void, NotConnectedError | MessageTooLargeError>;
 };
 
 type PendingJoin = {
@@ -134,6 +146,7 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
   const wsUrl = websocketUrl(options.url, path);
   const credentials: RequestCredentials = options.sendCookies === true ? 'include' : 'omit';
   const timers = resolveTimers(options.timers);
+  const limits = resolveLimits(options.limits);
   const pubsub = Effect.runSync(PubSub.unbounded<NetworkingClientEvent>());
 
   let closed = false;
@@ -234,6 +247,11 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
   };
 
   const handleApp = (bytes: Uint8Array): void => {
+    if (bytes.byteLength > limits.messageBytes) {
+      transport?.close();
+      loseConnection();
+      return;
+    }
     publish(pubsub, { _tag: 'MessageReceived', bytes: copyBytes(bytes) });
   };
 
@@ -418,6 +436,9 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
           if (response.status === 204) {
             continue;
           }
+          if (response.status === 403) {
+            return;
+          }
           if (!response.ok) {
             throw new Error('poll failed');
           }
@@ -458,6 +479,10 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
             '/send',
             encodeBatch({ seq: current.seq, ack: lastServerSeq, messages: current.messages }),
           );
+          if (response.status === 403) {
+            loseConnection();
+            return;
+          }
           if (!response.ok) {
             throw new Error('send failed');
           }
@@ -684,11 +709,14 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
         rejoiningRooms.delete(roomId);
         return Effect.void;
       }),
-    send: (bytes) =>
-      Effect.suspend(() => {
+    send: (bytes): Effect.Effect<void, NotConnectedError | MessageTooLargeError> =>
+      Effect.suspend((): Effect.Effect<void, NotConnectedError | MessageTooLargeError> => {
         const current = requireTransport();
         if (current === undefined) {
           return Effect.fail(new NotConnectedError());
+        }
+        if (bytes.byteLength > limits.messageBytes) {
+          return Effect.fail(new MessageTooLargeError({ size: bytes.byteLength, limit: limits.messageBytes }));
         }
         current.sendApp(bytes);
         return Effect.void;
