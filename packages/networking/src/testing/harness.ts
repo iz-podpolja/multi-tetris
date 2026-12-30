@@ -106,25 +106,195 @@ export async function openHarness(browser: Browser, origin: string): Promise<Pag
   return page;
 }
 
+export type HarnessEvent = {
+  readonly _tag: string;
+  readonly connectionId?: string;
+  readonly roomId?: string;
+  readonly connectionIds?: ReadonlyArray<string>;
+  readonly bytes?: ReadonlyArray<number>;
+};
+
 export async function waitForHarnessEvent(
   page: Page,
   tag: string,
   timeoutMs = 5_000,
-): Promise<{ readonly _tag: string; readonly connectionId?: string }> {
+  roomId?: string,
+): Promise<HarnessEvent> {
   await page.waitForFunction(
-    (expected) => {
-      const harness = (globalThis as { harness?: { events: Array<{ _tag?: string }> } }).harness;
-      return harness?.events.some((event) => event._tag === expected) ?? false;
+    ({ expected, expectedRoomId }) => {
+      const harness = (globalThis as { harness?: { events: Array<{ _tag?: string; roomId?: string }> } }).harness;
+      return (
+        harness?.events.some(
+          (event) => event._tag === expected && (expectedRoomId === undefined || event.roomId === expectedRoomId),
+        ) ?? false
+      );
     },
-    tag,
+    { expected: tag, expectedRoomId: roomId },
     { timeout: timeoutMs },
   );
-  const event = await page.evaluate((expected) => {
-    const harness = (globalThis as { harness?: { events: Array<{ _tag: string; connectionId?: string }> } }).harness;
-    return harness?.events.find((item) => item._tag === expected);
-  }, tag);
+  const event = await page.evaluate(
+    ({ expected, expectedRoomId }) => {
+      const harness = (
+        globalThis as {
+          harness?: {
+            events: Array<{
+              _tag: string;
+              connectionId?: string;
+              roomId?: string;
+              connectionIds?: ReadonlyArray<string>;
+              bytes?: ReadonlyArray<number>;
+            }>;
+          };
+        }
+      ).harness;
+      return harness?.events.find(
+        (item) => item._tag === expected && (expectedRoomId === undefined || item.roomId === expectedRoomId),
+      );
+    },
+    { expected: tag, expectedRoomId: roomId },
+  );
   if (event === undefined) {
     throw new Error(`missing harness event ${tag}`);
   }
   return event;
+}
+
+export async function harnessEvents(page: Page): Promise<Array<HarnessEvent>> {
+  return page.evaluate(() => {
+    const harness = (globalThis as { harness?: { events: Array<HarnessEvent> } }).harness;
+    return harness?.events ?? [];
+  });
+}
+
+export async function waitForHarnessEventCount(
+  page: Page,
+  tag: string,
+  count: number,
+  timeoutMs = 5_000,
+): Promise<Array<HarnessEvent>> {
+  await page.waitForFunction(
+    ({ expected, expectedCount }) => {
+      const harness = (globalThis as { harness?: { events: Array<{ _tag?: string }> } }).harness;
+      return (harness?.events.filter((event) => event._tag === expected).length ?? 0) >= expectedCount;
+    },
+    { expected: tag, expectedCount: count },
+    { timeout: timeoutMs },
+  );
+  return (await harnessEvents(page)).filter((event) => event._tag === tag);
+}
+
+export async function waitForRoster(
+  page: Page,
+  roomId: string,
+  connectionIds: ReadonlyArray<string>,
+  timeoutMs = 5_000,
+): Promise<HarnessEvent> {
+  const expected = [...connectionIds].sort();
+  await page.waitForFunction(
+    ({ expectedRoomId, expectedIds }) => {
+      const harness = (
+        globalThis as {
+          harness?: { events: Array<{ _tag?: string; roomId?: string; connectionIds?: ReadonlyArray<string> }> };
+        }
+      ).harness;
+      return (
+        harness?.events.some((event) => {
+          if (event._tag !== 'RosterChanged' || event.roomId !== expectedRoomId || event.connectionIds === undefined) {
+            return false;
+          }
+          const actual = [...event.connectionIds].sort();
+          return actual.length === expectedIds.length && actual.every((id, index) => id === expectedIds[index]);
+        }) ?? false
+      );
+    },
+    { expectedRoomId: roomId, expectedIds: expected },
+    { timeout: timeoutMs },
+  );
+  const events = await harnessEvents(page);
+  const match = events.find((event) => {
+    if (event._tag !== 'RosterChanged' || event.roomId !== roomId || event.connectionIds === undefined) {
+      return false;
+    }
+    const actual = [...event.connectionIds].sort();
+    return actual.length === expected.length && actual.every((id, index) => id === expected[index]);
+  });
+  if (match === undefined) {
+    throw new Error(`missing roster for ${roomId}`);
+  }
+  return match;
+}
+
+export async function harnessJoin(page: Page, roomId: string): Promise<{ ok: boolean; tag?: string }> {
+  return page.evaluate(
+    (id) =>
+      (
+        globalThis as unknown as {
+          harness: { join: (roomId: string) => Promise<{ ok: boolean; tag?: string }> };
+        }
+      ).harness.join(id),
+    roomId,
+  );
+}
+
+export async function harnessLeave(page: Page, roomId: string): Promise<{ ok: boolean; tag?: string }> {
+  return page.evaluate(
+    (id) =>
+      (
+        globalThis as unknown as {
+          harness: { leave: (roomId: string) => Promise<{ ok: boolean; tag?: string }> };
+        }
+      ).harness.leave(id),
+    roomId,
+  );
+}
+
+export async function harnessSend(page: Page, bytes: ReadonlyArray<number>): Promise<{ ok: boolean; tag?: string }> {
+  return page.evaluate(
+    (payload) =>
+      (
+        globalThis as unknown as {
+          harness: { send: (bytes: ReadonlyArray<number>) => Promise<{ ok: boolean; tag?: string }> };
+        }
+      ).harness.send(payload),
+    bytes,
+  );
+}
+
+export async function harnessClose(page: Page): Promise<void> {
+  await page.evaluate(() =>
+    (
+      globalThis as unknown as {
+        harness: { close: () => Promise<void> };
+      }
+    ).harness.close(),
+  );
+}
+
+export async function createAndConnect(page: Page, url: string): Promise<string> {
+  await page.evaluate((origin) => {
+    (
+      globalThis as unknown as {
+        harness: { create: (options: { url: string }) => void };
+      }
+    ).harness.create({ url: origin });
+  }, url);
+  const connected = page.evaluate(() =>
+    (
+      globalThis as unknown as {
+        harness: { connect: () => Promise<{ ok: boolean }> };
+      }
+    ).harness.connect(),
+  );
+  const event = await waitForHarnessEvent(page, 'Connected');
+  expectConnect(await connected);
+  if (event.connectionId === undefined || event.connectionId === '') {
+    throw new Error('missing connection id');
+  }
+  return event.connectionId;
+}
+
+function expectConnect(result: { ok: boolean }): void {
+  if (!result.ok) {
+    throw new Error('connect failed');
+  }
 }
