@@ -1,7 +1,7 @@
 import { Effect, Stream } from 'effect';
 import { createNetworkingClient, type NetworkingClient, type NetworkingClientOptions } from '../client';
 
-type ConnectResult = { readonly ok: true } | { readonly ok: false; readonly tag: string };
+type ConnectResult = { readonly ok: true } | { readonly ok: false; readonly tag: string; readonly reason?: string };
 type JoinResult = { readonly ok: true } | { readonly ok: false; readonly tag: string };
 type SendResult = { readonly ok: true } | { readonly ok: false; readonly tag: string };
 
@@ -39,6 +39,12 @@ function errorTag(error: unknown): string {
   return typeof error === 'object' && error !== null && '_tag' in error && typeof error._tag === 'string'
     ? error._tag
     : 'unknown';
+}
+
+function errorReason(error: unknown): string | undefined {
+  return typeof error === 'object' && error !== null && 'reason' in error && typeof error.reason === 'string'
+    ? error.reason
+    : undefined;
 }
 
 function recordEvent(event: unknown): void {
@@ -83,7 +89,8 @@ const harness: Harness = {
       await Effect.runPromise(requireClient().connect());
       return { ok: true };
     } catch (error) {
-      return { ok: false, tag: errorTag(error) };
+      const reason = errorReason(error);
+      return reason === undefined ? { ok: false, tag: errorTag(error) } : { ok: false, tag: errorTag(error), reason };
     }
   },
   async close() {

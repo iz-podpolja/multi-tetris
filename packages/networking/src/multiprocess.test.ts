@@ -19,6 +19,7 @@ import {
   harnessEvents,
   harnessJoin,
   harnessLeave,
+  harnessSend,
   harnessSendToPeer,
   launchBrowser,
   listen,
@@ -434,6 +435,56 @@ describe('Rooms across several server processes', () => {
 
     await harnessClose(client.page);
     await harnessClose(recovered.page);
+  });
+
+  it('keeps a Connection that is still registering when a lease sweep runs', async () => {
+    const inner = createMemoryStore();
+    let releaseAdd: (() => void) | undefined;
+    const addHeld = new Promise<void>((resolve) => {
+      releaseAdd = resolve;
+    });
+    let addStarted = false;
+    const store: NetworkingStore = {
+      ...inner,
+      addConnection: (connection) =>
+        Effect.promise(async () => {
+          addStarted = true;
+          await addHeld;
+          await Effect.runPromise(inner.addConnection(connection));
+        }),
+    };
+    const { origin } = await startProcess({
+      store,
+      timers: { leaseRenewMs: 40, leaseExpireMs: 80 },
+    });
+    const page = await openHarness(browser, origin);
+    pages.push(page);
+    await page.evaluate((url) => {
+      (
+        globalThis as unknown as {
+          harness: { create: (options: { url: string; iceServers: [] }) => void };
+        }
+      ).harness.create({ url, iceServers: [] });
+    }, origin);
+    const connecting = page.evaluate(() =>
+      (
+        globalThis as unknown as {
+          harness: { connect: () => Promise<{ ok: boolean }> };
+        }
+      ).harness.connect(),
+    );
+    await expect.poll(() => addStarted).toBe(true);
+    await new Promise((resolve) => {
+      setTimeout(resolve, 200);
+    });
+    releaseAdd?.();
+    expect(await connecting).toEqual({ ok: true });
+    const connected = await waitForHarnessEvent(page, 'Connected');
+    expect(connected.connectionId).toEqual(expect.any(String));
+    expect(await harnessSend(page, [9])).toEqual({ ok: true });
+    expect((await harnessEvents(page)).some((event) => event._tag === 'Disconnected')).toBe(false);
+
+    await harnessClose(page);
   });
 
   it('drops local Connections after this process lease was reaped', async () => {

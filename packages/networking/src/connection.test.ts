@@ -173,7 +173,7 @@ describe('WebSocket Connection', () => {
         }
       ).harness.connect(),
     );
-    expect(reconnect).toEqual({ ok: false, tag: 'ConnectError' });
+    expect(reconnect).toEqual({ ok: false, tag: 'ConnectError', reason: 'closed' });
 
     const openedAgain = waitForServerEvent(networking.events, 'ConnectionOpened', '300 millis');
     await expect(openedAgain).rejects.toThrow();
@@ -206,7 +206,7 @@ describe('WebSocket Connection', () => {
         }
       ).harness.connect(),
     );
-    expect(result).toEqual({ ok: false, tag: 'ConnectError' });
+    expect(result).toEqual({ ok: false, tag: 'ConnectError', reason: 'failed' });
 
     await Effect.runPromise(networking.start());
     const opened = waitForServerEvent(networking.events, 'ConnectionOpened', '400 millis');
@@ -290,7 +290,7 @@ describe('WebSocket Connection', () => {
         }
       ).harness.connect(),
     );
-    expect(mismatched).toEqual({ ok: false, tag: 'ConnectError' });
+    expect(mismatched).toEqual({ ok: false, tag: 'ConnectError', reason: 'failed' });
 
     const opened = waitForServerEvent(networking.events, 'ConnectionOpened', '400 millis');
     await expect(opened).rejects.toThrow();
