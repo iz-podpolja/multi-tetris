@@ -116,6 +116,7 @@ export type NetworkingClient = {
 type PendingJoin = {
   readonly succeed: () => void;
   readonly fail: (error: JoinRefusedError | NotConnectedError) => void;
+  readonly cancel: () => void;
 };
 
 type Transport = {
@@ -285,6 +286,14 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
       } else {
         join.fail(result);
       }
+    }
+  };
+
+  const cancelJoins = (roomId: string): void => {
+    const pending = pendingJoins.get(roomId) ?? [];
+    pendingJoins.delete(roomId);
+    for (const join of pending) {
+      join.cancel();
     }
   };
 
@@ -925,6 +934,9 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
           fail: (error) => {
             resume(Effect.fail(error));
           },
+          cancel: () => {
+            resume(Effect.interrupt);
+          },
         });
         pendingJoins.set(roomId, pending);
         current.sendControl(encodeControl({ type: 'join', roomId }));
@@ -939,7 +951,7 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
         rooms.delete(roomId);
         desiredRooms.delete(roomId);
         rejoiningRooms.delete(roomId);
-        settleJoins(roomId, new NotConnectedError());
+        cancelJoins(roomId);
         syncMesh();
         return Effect.void;
       }),

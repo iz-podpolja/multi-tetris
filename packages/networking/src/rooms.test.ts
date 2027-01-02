@@ -288,6 +288,38 @@ describe('Rooms and bytes over WebSocket', () => {
     expect(closedError).toBeInstanceOf(UnknownConnectionError);
   });
 
+  it('does not fail a pending join with NotConnectedError when leave cancels it', async () => {
+    const { origin, networking, page } = await startAttachedServer();
+    let heldRoster: string | undefined;
+    await page.routeWebSocket(/.*/, (ws) => {
+      const server = ws.connectToServer();
+      server.onMessage((message) => {
+        if (typeof message === 'string' && message.includes('"type":"roster"')) {
+          heldRoster = message;
+          return;
+        }
+        ws.send(message);
+      });
+      ws.onMessage((message) => {
+        server.send(message);
+      });
+    });
+
+    await createAndConnect(page, origin);
+    const joining = harnessJoin(page, 'game-1');
+    await expect.poll(() => heldRoster !== undefined).toBe(true);
+    expect(await harnessLeave(page, 'game-1')).toEqual({ ok: true });
+    const join = await joining;
+
+    expect(join.ok).toBe(false);
+    expect(join.tag).not.toBe('NotConnectedError');
+    expect(await harnessSend(page, [1])).toEqual({ ok: true });
+    expect((await harnessEvents(page)).some((event) => event._tag === 'Disconnected')).toBe(false);
+
+    await harnessClose(page);
+    await Effect.runPromise(networking.stop());
+  });
+
   it('ignores a late roster after the client has already left the Room', async () => {
     const { origin, networking, page } = await startAttachedServer();
     let heldRoster: string | undefined;
