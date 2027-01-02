@@ -38,7 +38,7 @@ export default defineConfig(({ mode }) => {
         fileName: () => `${target}.js`,
       },
       rolldownOptions: {
-        external: isServer ? ['effect', /^node:/] : ['effect'],
+        external: isServer ? ['effect', 'ws', /^node:/] : ['effect'],
       },
     },
     test: {
