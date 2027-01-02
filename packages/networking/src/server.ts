@@ -9,6 +9,7 @@ import { defaultCheckOrigin, headerValue } from './server/origin';
 import { createMemoryStore, type NetworkingStore } from './server/store';
 import {
   type BatchMessage,
+  batchSize,
   decodeBatch,
   encodeAppMessage,
   encodeBatch,
@@ -259,8 +260,11 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
   const checkOrigin = options.checkOrigin ?? defaultCheckOrigin;
   const timers = resolveTimers(options.timers);
   const limits = resolveLimits(options.limits);
+  // A polling batch must fit at least one message of the largest allowed size.
+  const bodyLimit = Math.max(limits.queueBytes, batchSize([encodeAppMessage(new Uint8Array(0))]) + limits.messageBytes);
   const pubsub = Effect.runSync(PubSub.unbounded<NetworkingServerEvent>());
   const connections = new Map<string, LiveConnection>();
+  const registering = new Set<string>();
   const polling = new Map<string, PollingState>();
   const store = options.store ?? createMemoryStore();
   const bus = options.bus ?? createMemoryBus();
@@ -435,6 +439,9 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
 
   const dropReapedLocalConnections = async (): Promise<void> => {
     for (const connectionId of [...connections.keys()]) {
+      if (registering.has(connectionId)) {
+        continue;
+      }
       const owner = await runAdapter(store.processOf(connectionId));
       if (owner === processId) {
         continue;
@@ -828,6 +835,15 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
     return connection;
   };
 
+  const registerConnection = async (connectionId: string): Promise<void> => {
+    registering.add(connectionId);
+    try {
+      await runAdapter(store.addConnection({ connectionId, processId }));
+    } finally {
+      registering.delete(connectionId);
+    }
+  };
+
   const authenticatePolling = (
     req: IncomingMessage,
   ): { readonly connection: LiveConnection; readonly state: PollingState } | undefined => {
@@ -871,13 +887,12 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
 
     const pathname = pathnameOf(req.url);
     const suffix = pathname === path ? '' : pathname.slice(path.length);
-    const bodyLimit = limits.queueBytes;
 
     if (suffix === '' || suffix === '/') {
       await readBody(req, bodyLimit);
       const connection = openConnection('polling');
       try {
-        await runAdapter(store.addConnection({ connectionId: connection.id, processId }));
+        await registerConnection(connection.id);
       } catch {
         dropLocal(connection.id);
         writeEmpty(res, 500, corsOrigin);
@@ -887,7 +902,12 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
       writeJson(
         res,
         200,
-        { connectionId: connection.id, secret: connection.secret, pollHoldMs: timers.pollHoldMs },
+        {
+          connectionId: connection.id,
+          secret: connection.secret,
+          pollHoldMs: timers.pollHoldMs,
+          batchBytes: bodyLimit,
+        },
         corsOrigin,
       );
       return;
@@ -1066,7 +1086,7 @@ export function createNetworkingServer(options: NetworkingServerOptions): Networ
       const connection = openConnection('websocket', websocket, socket);
       void (async () => {
         try {
-          await runAdapter(store.addConnection({ connectionId: connection.id, processId }));
+          await registerConnection(connection.id);
         } catch {
           websocket.close();
           dropLocal(connection.id);
