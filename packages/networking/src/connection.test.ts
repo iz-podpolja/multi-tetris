@@ -3,11 +3,20 @@ import { Effect, Option, Stream } from 'effect';
 import type { Browser, Page } from 'playwright';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
-import { createNetworkingServer, type NetworkingServerEvent } from './server';
+import {
+  AdapterError,
+  createMemoryStore,
+  createNetworkingServer,
+  type NetworkingServerEvent,
+  type NetworkingStore,
+} from './server';
 import {
   bundleBrowserHarness,
   closeServer,
   createHostServer,
+  harnessClose,
+  harnessEvents,
+  harnessSend,
   launchBrowser,
   listen,
   openHarness,
@@ -164,7 +173,7 @@ describe('WebSocket Connection', () => {
         }
       ).harness.connect(),
     );
-    expect(reconnect).toEqual({ ok: false, tag: 'ConnectError' });
+    expect(reconnect).toEqual({ ok: false, tag: 'ConnectError', reason: 'closed' });
 
     const openedAgain = waitForServerEvent(networking.events, 'ConnectionOpened', '300 millis');
     await expect(openedAgain).rejects.toThrow();
@@ -197,7 +206,7 @@ describe('WebSocket Connection', () => {
         }
       ).harness.connect(),
     );
-    expect(result).toEqual({ ok: false, tag: 'ConnectError' });
+    expect(result).toEqual({ ok: false, tag: 'ConnectError', reason: 'failed' });
 
     await Effect.runPromise(networking.start());
     const opened = waitForServerEvent(networking.events, 'ConnectionOpened', '400 millis');
@@ -281,13 +290,43 @@ describe('WebSocket Connection', () => {
         }
       ).harness.connect(),
     );
-    expect(mismatched).toEqual({ ok: false, tag: 'ConnectError' });
+    expect(mismatched).toEqual({ ok: false, tag: 'ConnectError', reason: 'failed' });
 
     const opened = waitForServerEvent(networking.events, 'ConnectionOpened', '400 millis');
     await expect(opened).rejects.toThrow();
 
     await page.close();
   }, 15_000);
+
+  it('accepts a matching IPv6 Origin hostname', async () => {
+    const httpServer = createHostServer(harnessSource);
+    servers.push(httpServer);
+    const port = await listen(httpServer, '::1');
+    const networking = createNetworkingServer({
+      httpServer,
+      authorizeJoin: () => true,
+    });
+    await Effect.runPromise(networking.start());
+
+    const opened = await new Promise<'refused' | 'opened'>((resolve) => {
+      const socket = new WebSocket(`ws://[::1]:${port}/networking`, {
+        origin: `http://[::1]:${port + 1}`,
+      });
+      socket.once('open', () => {
+        socket.close();
+        resolve('opened');
+      });
+      socket.once('unexpected-response', () => {
+        resolve('refused');
+      });
+      socket.once('error', () => {
+        resolve('refused');
+      });
+    });
+    expect(opened).toBe('opened');
+
+    await Effect.runPromise(networking.stop());
+  });
 
   it('lets the host replace the Origin check', async () => {
     const httpServer = createHostServer(harnessSource);
@@ -381,6 +420,135 @@ describe('WebSocket Connection', () => {
     );
     await Effect.runPromise(networking.stop());
     await page.close();
+  });
+
+  it('opens one Connection when connect is called twice at the same time', async () => {
+    const { origin, networking, page } = await startAttachedServer();
+    await page.evaluate((url) => {
+      (
+        globalThis as unknown as {
+          harness: { create: (options: { url: string }) => void };
+        }
+      ).harness.create({ url });
+    }, origin);
+
+    const opened: Array<string> = [];
+    Effect.runFork(
+      Stream.runForEach(networking.events, (event) =>
+        Effect.sync(() => {
+          if (event._tag === 'ConnectionOpened') {
+            opened.push(event.connectionId);
+          }
+        }),
+      ),
+    );
+
+    const results = await page.evaluate(() =>
+      Promise.all([
+        (
+          globalThis as unknown as {
+            harness: { connect: () => Promise<{ ok: boolean }> };
+          }
+        ).harness.connect(),
+        (
+          globalThis as unknown as {
+            harness: { connect: () => Promise<{ ok: boolean }> };
+          }
+        ).harness.connect(),
+      ]),
+    );
+    await waitForHarnessEvent(page, 'Connected');
+    await new Promise((resolve) => {
+      setTimeout(resolve, 100);
+    });
+
+    expect(results).toEqual([{ ok: true }, { ok: true }]);
+    expect(opened).toHaveLength(1);
+
+    await harnessClose(page);
+    await Effect.runPromise(networking.stop());
+  });
+
+  it('stays closed when close runs while connect is still opening a transport', async () => {
+    const { origin, networking, page } = await startAttachedServer();
+    await page.routeWebSocket(/.*/, (ws) => {
+      void ws.close();
+    });
+    let releaseOpen: (() => void) | undefined;
+    const openHeld = new Promise<void>((resolve) => {
+      releaseOpen = resolve;
+    });
+    await page.route(`${origin}/networking`, async (route) => {
+      if (route.request().method() !== 'POST' || new URL(route.request().url()).pathname !== '/networking') {
+        await route.continue();
+        return;
+      }
+      await openHeld;
+      await route.continue();
+    });
+    await page.evaluate((url) => {
+      (
+        globalThis as unknown as {
+          harness: { create: (options: { url: string }) => void };
+        }
+      ).harness.create({ url });
+    }, origin);
+
+    const connecting = page.evaluate(() =>
+      (
+        globalThis as unknown as {
+          harness: { connect: () => Promise<{ ok: boolean; tag?: string }> };
+        }
+      ).harness.connect(),
+    );
+    await page.waitForRequest(
+      (request) => request.method() === 'POST' && new URL(request.url()).pathname === '/networking',
+    );
+    await harnessClose(page);
+    releaseOpen?.();
+    const result = await connecting;
+    await new Promise((resolve) => {
+      setTimeout(resolve, 200);
+    });
+
+    expect(result.ok).toBe(false);
+    expect((await harnessEvents(page)).some((event) => event._tag === 'Connected')).toBe(false);
+    expect(await harnessSend(page, [1])).toEqual({ ok: false, tag: 'NotConnectedError' });
+
+    await Effect.runPromise(networking.stop());
+  }, 15_000);
+
+  it('restores host HTTP routes after a stop that fails on the store', async () => {
+    const httpServer = createHostServer(harnessSource);
+    servers.push(httpServer);
+    const port = await listen(httpServer);
+    const inner = createMemoryStore();
+    let failRelease = true;
+    const store: NetworkingStore = {
+      ...inner,
+      releaseLease: (processId) => {
+        if (failRelease) {
+          failRelease = false;
+          return Effect.fail(new AdapterError({ adapter: 'store', reason: 'unavailable' }));
+        }
+        return inner.releaseLease(processId);
+      },
+    };
+    const networking = createNetworkingServer({
+      httpServer,
+      authorizeJoin: () => true,
+      store,
+    });
+
+    await Effect.runPromise(networking.start());
+    const stopError = await Effect.runPromise(Effect.flip(networking.stop()));
+    expect(stopError).toBeInstanceOf(AdapterError);
+
+    await Effect.runPromise(networking.start());
+    await Effect.runPromise(networking.stop());
+    const after = await fetch(`http://127.0.0.1:${port}/health`);
+    expect(after.status).toBe(200);
+    expect(await after.text()).toBe('ok');
   });
 
   it('keeps an always-answering host listener working on the shared port', async () => {

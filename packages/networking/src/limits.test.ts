@@ -10,6 +10,7 @@ import {
   createAndConnect,
   createHostServer,
   harnessClose,
+  harnessJoin,
   harnessSend,
   harnessSendFilled,
   launchBrowser,
@@ -18,6 +19,7 @@ import {
   removeDir,
   waitForHarnessEvent,
   waitForHarnessEventCount,
+  waitForRoster,
 } from './testing/harness';
 
 const defaultMessageBytes = 64 * 1024;
@@ -130,6 +132,18 @@ describe('Client-server size and queue limits', () => {
     pages.push(page);
     return { port, origin, networking, page };
   }
+
+  it('still joins a Room when the app message limit is smaller than a roster', async () => {
+    const { origin, networking, page } = await startAttachedServer({
+      limits: { messageBytes: 16 },
+    });
+    const connectionId = await createAndConnect(page, origin, { limits: { messageBytes: 16 } });
+    expect(await harnessJoin(page, 'game-1')).toEqual({ ok: true });
+    await waitForRoster(page, 'game-1', [connectionId]);
+
+    await harnessClose(page);
+    await Effect.runPromise(networking.stop());
+  });
 
   it('fails a client send larger than 64 KiB with MessageTooLargeError', async () => {
     const { origin, networking, page } = await startAttachedServer();
@@ -327,6 +341,27 @@ describe('Client-server size and queue limits', () => {
     await harnessClose(page);
     await Effect.runPromise(networking.stop());
   }, 15_000);
+
+  it('delivers a max-size polling message when the queue limit is smaller than that message', async () => {
+    const timers = { websocketWaitMs: 40 };
+    const limits = { messageBytes: 64, queueBytes: 32 };
+    const { origin, networking, page } = await startAttachedServer({ limits, timers });
+    await page.routeWebSocket(/.*/, (ws) => {
+      void ws.close();
+    });
+    await createAndConnect(page, origin, { limits, timers });
+
+    const received = waitForServerEvent(networking.events, 'MessageReceived');
+    expect(await harnessSendFilled(page, 64)).toEqual({ ok: true });
+    const message = await received;
+    expect(message._tag).toBe('MessageReceived');
+    if (message._tag === 'MessageReceived') {
+      expect(message.bytes.byteLength).toBe(64);
+    }
+
+    await harnessClose(page);
+    await Effect.runPromise(networking.stop());
+  });
 
   it('closes a slow polling Connection that exceeds the queue limit', async () => {
     const timers = {

@@ -18,6 +18,8 @@ import {
   harnessClose,
   harnessEvents,
   harnessJoin,
+  harnessLeave,
+  harnessSend,
   harnessSendToPeer,
   launchBrowser,
   listen,
@@ -328,9 +330,207 @@ describe('Rooms across several server processes', () => {
     expect(error.adapter).toBe('store');
 
     await harnessClose(client.page);
-    const stopError = await Effect.runPromise(Effect.flip(networking.stop()));
-    expect(stopError).toBeInstanceOf(AdapterError);
-    expect(stopError.adapter).toBe('store');
+    await Effect.runPromise(networking.stop());
+  });
+
+  it('surfaces a lease renewal failure as AdapterError without crashing', async () => {
+    const inner = createMemoryStore();
+    let failRenew = false;
+    const store: NetworkingStore = {
+      ...inner,
+      renewLease: (processId, expireAfterMs) => {
+        if (failRenew) {
+          return Effect.fail(new AdapterError({ adapter: 'store', reason: 'unavailable' }));
+        }
+        return inner.renewLease(processId, expireAfterMs);
+      },
+    };
+    const { origin, networking } = await startProcess({
+      store,
+      bus: createMemoryBus(),
+      timers: { leaseRenewMs: 30, leaseExpireMs: 80 },
+    });
+    const client = await openClient(origin);
+    failRenew = true;
+    await new Promise((resolve) => {
+      setTimeout(resolve, 80);
+    });
+    const error = await Effect.runPromise(Effect.flip(networking.send(client.connectionId, new Uint8Array([1]))));
+    expect(error).toBeInstanceOf(AdapterError);
+    expect(error.adapter).toBe('store');
+
+    const health = await fetch(`${origin}/health`);
+    expect(await health.text()).toBe('ok');
+    await harnessClose(client.page);
+  });
+
+  it('surfaces a store failure while notifying a Room as AdapterError', async () => {
+    const inner = createMemoryStore();
+    let failMembers = false;
+    const store: NetworkingStore = {
+      ...inner,
+      members: (roomId) => {
+        if (failMembers) {
+          return Effect.fail(new AdapterError({ adapter: 'store', reason: 'unavailable' }));
+        }
+        return inner.members(roomId);
+      },
+    };
+    const { origin, networking } = await startProcess({ store, bus: createMemoryBus() });
+    const client = await openClient(origin);
+    failMembers = true;
+    expect(await harnessJoin(client.page, 'game-1')).toEqual({ ok: true });
+    await new Promise((resolve) => {
+      setTimeout(resolve, 50);
+    });
+    const error = await Effect.runPromise(Effect.flip(networking.send(client.connectionId, new Uint8Array([1]))));
+    expect(error).toBeInstanceOf(AdapterError);
+    expect(error.adapter).toBe('store');
+    await harnessClose(client.page);
+  });
+
+  it('surfaces a store failure on leave as AdapterError', async () => {
+    const inner = createMemoryStore();
+    const store: NetworkingStore = {
+      ...inner,
+      leaveRoom: () => Effect.fail(new AdapterError({ adapter: 'store', reason: 'unavailable' })),
+    };
+    const { origin, networking } = await startProcess({ store, bus: createMemoryBus() });
+    const client = await openClient(origin);
+    expect(await harnessJoin(client.page, 'game-1')).toEqual({ ok: true });
+    await waitForRoster(client.page, 'game-1', [client.connectionId]);
+    expect(await harnessLeave(client.page, 'game-1')).toEqual({ ok: true });
+    await new Promise((resolve) => {
+      setTimeout(resolve, 50);
+    });
+    const error = await Effect.runPromise(Effect.flip(networking.send(client.connectionId, new Uint8Array([1]))));
+    expect(error).toBeInstanceOf(AdapterError);
+    expect(error.adapter).toBe('store');
+    await harnessClose(client.page);
+  });
+
+  it('lets a local send succeed after a remembered adapter failure has been observed', async () => {
+    const inner = createMemoryStore();
+    let failJoin = true;
+    const store: NetworkingStore = {
+      ...inner,
+      joinRoom: (connectionId, roomId) => {
+        if (failJoin) {
+          failJoin = false;
+          return Effect.fail(new AdapterError({ adapter: 'store', reason: 'unavailable' }));
+        }
+        return inner.joinRoom(connectionId, roomId);
+      },
+    };
+    const { origin, networking } = await startProcess({ store, bus: createMemoryBus() });
+    const client = await openClient(origin);
+    expect(await harnessJoin(client.page, 'game-1')).not.toEqual({ ok: true });
+    const first = await Effect.runPromise(Effect.flip(networking.send(client.connectionId, new Uint8Array([1]))));
+    expect(first).toBeInstanceOf(AdapterError);
+
+    const recovered = await openClient(origin);
+    expect(await harnessJoin(recovered.page, 'game-1')).toEqual({ ok: true });
+    await Effect.runPromise(networking.send(recovered.connectionId, new Uint8Array([2])));
+    expect((await waitForHarnessEvent(recovered.page, 'MessageReceived')).bytes).toEqual([2]);
+
+    await harnessClose(client.page);
+    await harnessClose(recovered.page);
+  });
+
+  it('keeps a Connection that is still registering when a lease sweep runs', async () => {
+    const inner = createMemoryStore();
+    let releaseAdd: (() => void) | undefined;
+    const addHeld = new Promise<void>((resolve) => {
+      releaseAdd = resolve;
+    });
+    let addStarted = false;
+    const store: NetworkingStore = {
+      ...inner,
+      addConnection: (connection) =>
+        Effect.promise(async () => {
+          addStarted = true;
+          await addHeld;
+          await Effect.runPromise(inner.addConnection(connection));
+        }),
+    };
+    const { origin } = await startProcess({
+      store,
+      timers: { leaseRenewMs: 40, leaseExpireMs: 80 },
+    });
+    const page = await openHarness(browser, origin);
+    pages.push(page);
+    await page.evaluate((url) => {
+      (
+        globalThis as unknown as {
+          harness: { create: (options: { url: string; iceServers: [] }) => void };
+        }
+      ).harness.create({ url, iceServers: [] });
+    }, origin);
+    const connecting = page.evaluate(() =>
+      (
+        globalThis as unknown as {
+          harness: { connect: () => Promise<{ ok: boolean }> };
+        }
+      ).harness.connect(),
+    );
+    await expect.poll(() => addStarted).toBe(true);
+    await new Promise((resolve) => {
+      setTimeout(resolve, 200);
+    });
+    releaseAdd?.();
+    expect(await connecting).toEqual({ ok: true });
+    const connected = await waitForHarnessEvent(page, 'Connected');
+    expect(connected.connectionId).toEqual(expect.any(String));
+    expect(await harnessSend(page, [9])).toEqual({ ok: true });
+    expect((await harnessEvents(page)).some((event) => event._tag === 'Disconnected')).toBe(false);
+
+    await harnessClose(page);
+  });
+
+  it('drops local Connections after this process lease was reaped', async () => {
+    const inner = createMemoryStore();
+    const owners = new Map<string, string>();
+    let frozenProcessId: string | undefined;
+    const store: NetworkingStore = {
+      addConnection: (connection) => {
+        owners.set(connection.connectionId, connection.processId);
+        return inner.addConnection(connection);
+      },
+      removeConnection: (connectionId) => inner.removeConnection(connectionId),
+      processOf: (connectionId) => inner.processOf(connectionId),
+      connectionsOf: (processId) => inner.connectionsOf(processId),
+      joinRoom: (connectionId, roomId) => inner.joinRoom(connectionId, roomId),
+      leaveRoom: (connectionId, roomId) => inner.leaveRoom(connectionId, roomId),
+      leaveAllRooms: (connectionId) => inner.leaveAllRooms(connectionId),
+      members: (roomId) => inner.members(roomId),
+      roomsOf: (connectionId) => inner.roomsOf(connectionId),
+      renewLease: (processId, expireAfterMs) => {
+        if (frozenProcessId !== undefined && processId === frozenProcessId) {
+          return inner.renewLease(processId, 0);
+        }
+        return inner.renewLease(processId, expireAfterMs);
+      },
+      expiredProcesses: () => inner.expiredProcesses(),
+      releaseLease: (processId) => inner.releaseLease(processId),
+    };
+    const bus = createMemoryBus();
+    const timers = { leaseRenewMs: 40, leaseExpireMs: 80 };
+    const first = await startProcess({ store, bus, timers });
+    const second = await startProcess({ store, bus, timers });
+    const clientA = await openClient(first.origin);
+    const clientB = await openClient(second.origin);
+    expect(await harnessJoin(clientA.page, 'game-1')).toEqual({ ok: true });
+    expect(await harnessJoin(clientB.page, 'game-1')).toEqual({ ok: true });
+    await waitForRoster(clientB.page, 'game-1', [clientA.connectionId, clientB.connectionId]);
+
+    frozenProcessId = owners.get(clientA.connectionId);
+    expect(frozenProcessId).toBeDefined();
+    await waitForRoster(clientB.page, 'game-1', [clientB.connectionId], 5_000);
+    frozenProcessId = undefined;
+    await waitForHarnessEvent(clientA.page, 'Disconnected', 5_000);
+
+    await harnessClose(clientA.page);
+    await harnessClose(clientB.page);
   });
 
   it('surfaces a store failure on close as AdapterError', async () => {

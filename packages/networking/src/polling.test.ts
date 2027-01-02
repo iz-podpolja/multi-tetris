@@ -1,4 +1,4 @@
-import type { Server } from 'node:http';
+import http, { type Server } from 'node:http';
 import { Effect, Option, Stream } from 'effect';
 import type { Browser, Page } from 'playwright';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
@@ -97,6 +97,7 @@ describe('Long-polling fallback', () => {
     authorizeJoin: (connectionId: string, roomId: string) => boolean = () => true,
     path?: string,
     timers?: Record<string, number>,
+    limits?: { readonly messageBytes?: number; readonly queueBytes?: number },
   ): Promise<{
     readonly port: number;
     readonly origin: string;
@@ -112,6 +113,7 @@ describe('Long-polling fallback', () => {
       path,
       authorizeJoin,
       timers,
+      limits,
     });
     await Effect.runPromise(networking.start());
     const page = await openHarness(browser, origin);
@@ -415,7 +417,7 @@ describe('Long-polling fallback', () => {
         }
       ).harness.connect(),
     );
-    expect(result).toEqual({ ok: false, tag: 'ConnectError' });
+    expect(result).toEqual({ ok: false, tag: 'ConnectError', reason: 'failed' });
     expect(Date.now() - started).toBeLessThan(8_000);
 
     const opened = waitForServerEvent(networking.events, 'ConnectionOpened', '400 millis');
@@ -539,6 +541,171 @@ describe('Long-polling fallback', () => {
     await harnessClose(polling.page);
     await Effect.runPromise(networking.stop());
   }, 20_000);
+
+  it('keeps the polling Connection when the abandoned WebSocket later closes', async () => {
+    const { origin, networking, page } = await startAttachedServer();
+    let hung: { close: () => Promise<void> | void } | undefined;
+    await page.routeWebSocket(/.*/, (ws) => {
+      hung = ws;
+    });
+
+    const connectionId = await createAndConnect(page, origin, { timeoutMs: 10_000 });
+    expect(hung).toBeDefined();
+    await hung?.close();
+    await new Promise((resolve) => {
+      setTimeout(resolve, 200);
+    });
+
+    expect((await harnessEvents(page)).some((event) => event._tag === 'Disconnected')).toBe(false);
+    const received = waitForServerMessages(networking.events, 1);
+    expect(await harnessSend(page, [1, 2, 3])).toEqual({ ok: true });
+    expect(Array.from((await received)[0]?.bytes ?? [])).toEqual([1, 2, 3]);
+    expect(connectionId).toEqual(expect.any(String));
+
+    await harnessClose(page);
+    await Effect.runPromise(networking.stop());
+  }, 20_000);
+
+  it('holds the next poll after the previous poll is aborted', async () => {
+    const { origin, networking } = await startAttachedServer(() => true, undefined, { pollHoldMs: 200 });
+    const opened = await fetch(`${origin}/networking`, {
+      method: 'POST',
+      headers: { origin },
+    });
+    const body = (await opened.json()) as { connectionId: string; secret: string };
+    const headers = {
+      origin,
+      'content-type': 'application/octet-stream',
+      'x-networking-connection-id': body.connectionId,
+      'x-networking-connection-secret': body.secret,
+    };
+    const emptyPoll = Buffer.from([0, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+    await new Promise<void>((resolve, reject) => {
+      const request = http.request(
+        `${origin}/networking/poll`,
+        {
+          method: 'POST',
+          headers: { ...headers, 'content-length': String(emptyPoll.byteLength) },
+        },
+        () => undefined,
+      );
+      request.on('error', () => undefined);
+      request.end(emptyPoll, () => {
+        setTimeout(() => {
+          request.destroy();
+          resolve();
+        }, 50);
+      });
+      request.on('error', reject);
+    });
+
+    const secondPoll = await fetch(`${origin}/networking/poll`, {
+      method: 'POST',
+      headers,
+      body: new Uint8Array([0, 0, 0, 2, 0, 0, 0, 0, 0, 0]),
+    });
+    expect(secondPoll.status).toBeGreaterThanOrEqual(200);
+    expect(secondPoll.status).toBeLessThan(300);
+
+    const health = await fetch(`${origin}/health`);
+    expect(await health.text()).toBe('ok');
+    await Effect.runPromise(networking.stop());
+  });
+
+  it('closes the server Connection when close runs while polling is still opening', async () => {
+    const { origin, networking, page } = await startAttachedServer(() => true, undefined, {
+      pollHoldMs: 400,
+      disconnectLimitMs: 800,
+    });
+    await blockWebSocket(page);
+    let releaseOpen: (() => void) | undefined;
+    const openHeld = new Promise<void>((resolve) => {
+      releaseOpen = resolve;
+    });
+    await page.route(`${origin}/networking`, async (route) => {
+      if (route.request().method() !== 'POST' || new URL(route.request().url()).pathname !== '/networking') {
+        await route.continue();
+        return;
+      }
+      await openHeld;
+      await route.continue();
+    });
+    await page.evaluate((url) => {
+      (
+        globalThis as unknown as {
+          harness: { create: (options: { url: string }) => void };
+        }
+      ).harness.create({ url });
+    }, origin);
+
+    const connecting = page.evaluate(() =>
+      (
+        globalThis as unknown as {
+          harness: { connect: () => Promise<{ ok: boolean; tag?: string; reason?: string }> };
+        }
+      ).harness.connect(),
+    );
+    await page.waitForRequest(
+      (request) => request.method() === 'POST' && new URL(request.url()).pathname === '/networking',
+    );
+    await harnessClose(page);
+    const opened = waitForServerEvent(networking.events, 'ConnectionOpened');
+    releaseOpen?.();
+    const openedEvent = await opened;
+    const result = await connecting;
+    const closed = await waitForServerEvent(networking.events, 'ConnectionClosed', '500 millis');
+
+    expect(result).toEqual({ ok: false, tag: 'ConnectError', reason: 'closed' });
+    expect((await harnessEvents(page)).some((event) => event._tag === 'Connected')).toBe(false);
+    expect(closed).toMatchObject({
+      _tag: 'ConnectionClosed',
+      connectionId: openedEvent._tag === 'ConnectionOpened' ? openedEvent.connectionId : '',
+    });
+
+    await Effect.runPromise(networking.stop());
+  }, 15_000);
+
+  it('delivers a burst of polling messages whose combined size exceeds the queue limit', async () => {
+    const { origin, networking, page } = await startAttachedServer(
+      () => true,
+      undefined,
+      { websocketWaitMs: 40 },
+      { messageBytes: 512, queueBytes: 1024 },
+    );
+    await blockWebSocket(page);
+    await createAndConnect(page, origin, {
+      timers: { websocketWaitMs: 40 },
+      limits: { messageBytes: 512, queueBytes: 1024 },
+    });
+
+    let releaseSend: (() => void) | undefined;
+    const sendHeld = new Promise<void>((resolve) => {
+      releaseSend = resolve;
+    });
+    await page.route('**/networking/send', async (route) => {
+      await sendHeld;
+      await route.continue();
+    });
+
+    const received = waitForServerMessages(networking.events, 3);
+    const sending = page.evaluate(() => {
+      const harness = (
+        globalThis as unknown as {
+          harness: { sendFilled: (length: number) => Promise<{ ok: boolean; tag?: string }> };
+        }
+      ).harness;
+      return Promise.all([harness.sendFilled(400), harness.sendFilled(400), harness.sendFilled(400)]);
+    });
+    await page.waitForRequest(
+      (request) => request.method() === 'POST' && new URL(request.url()).pathname === '/networking/send',
+    );
+    releaseSend?.();
+    expect(await sending).toEqual([{ ok: true }, { ok: true }, { ok: true }]);
+    expect((await received).map((message) => message.bytes.byteLength)).toEqual([400, 400, 400]);
+
+    await harnessClose(page);
+    await Effect.runPromise(networking.stop());
+  });
 
   it('refuses a polling Origin before a Connection exists', async () => {
     const { port, networking } = await startAttachedServer();
