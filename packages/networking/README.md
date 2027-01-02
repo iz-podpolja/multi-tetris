@@ -154,13 +154,13 @@ Control frames are internal. Callers see their effects, such as a roster change,
 
 The default path prefix is `/networking`. The host can override it on both the client and the server.
 
-| Path                     | Role                                                                                        |
-| ------------------------ | ------------------------------------------------------------------------------------------- |
-| `GET` upgrade            | WebSocket Connection                                                                        |
-| `POST /networking`       | Open a polling Connection. The JSON body returns `connectionId`, `secret` and `pollHoldMs`. |
-| `POST /networking/poll`  | Hold a poll and receive the next batch                                                      |
-| `POST /networking/send`  | Send a batch of client messages                                                             |
-| `POST /networking/close` | Close a polling Connection                                                                  |
+| Path                     | Role                                                                                                      |
+| ------------------------ | --------------------------------------------------------------------------------------------------------- |
+| `GET` upgrade            | WebSocket Connection                                                                                      |
+| `POST /networking`       | Open a polling Connection. The JSON body returns `connectionId`, `secret`, `pollHoldMs` and `batchBytes`. |
+| `POST /networking/poll`  | Hold a poll and receive the next batch                                                                    |
+| `POST /networking/send`  | Send a batch of client messages                                                                           |
+| `POST /networking/close` | Close a polling Connection                                                                                |
 
 Over WebSocket, text frames carry JSON control messages and binary frames carry app payloads. Over polling, each direction sends numbered binary batches. A batch starts with a sequence number, an acknowledgement, and a message count. Each message then has a kind (`1` control, `2` app), a length, and the bytes. Each side keeps a batch until the other confirms it.
 

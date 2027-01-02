@@ -13,6 +13,15 @@ export type PollingBatch = {
 };
 
 const headerLength = 10;
+const messageHeaderLength = 5;
+
+export function batchSize(messages: ReadonlyArray<BatchMessage>): number {
+  let size = headerLength;
+  for (const message of messages) {
+    size += messageHeaderLength + message.bytes.byteLength;
+  }
+  return size;
+}
 
 function writeUint32(view: DataView, offset: number, value: number): void {
   view.setUint32(offset, value);
@@ -23,11 +32,7 @@ function writeUint16(view: DataView, offset: number, value: number): void {
 }
 
 export function encodeBatch(batch: PollingBatch): Uint8Array<ArrayBuffer> {
-  let size = headerLength;
-  for (const message of batch.messages) {
-    size += 5 + message.bytes.byteLength;
-  }
-  const bytes = new Uint8Array(size);
+  const bytes = new Uint8Array(batchSize(batch.messages));
   const view = new DataView(bytes.buffer);
   writeUint32(view, 0, batch.seq);
   writeUint32(view, 4, batch.ack);

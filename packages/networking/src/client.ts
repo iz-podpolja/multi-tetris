@@ -2,6 +2,7 @@ import { Effect, PubSub, Schema, Stream } from 'effect';
 import { createMesh, defaultIceServers, type Mesh } from './client/mesh';
 import {
   type BatchMessage,
+  batchSize,
   decodeBatch,
   encodeAppMessage,
   encodeBatch,
@@ -520,12 +521,14 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
     if (!opened.ok) {
       throw new Error('failed');
     }
-    const body = (await opened.json()) as { connectionId?: unknown; secret?: unknown; pollHoldMs?: unknown };
+    const body = (await opened.json()) as {
+      connectionId?: unknown;
+      secret?: unknown;
+      pollHoldMs?: unknown;
+      batchBytes?: unknown;
+    };
     if (typeof body.connectionId !== 'string' || body.connectionId === '' || typeof body.secret !== 'string') {
       throw new Error('failed');
-    }
-    if (closed) {
-      throw new Error('closed');
     }
     connectionId = body.connectionId;
     secret = body.secret;
@@ -533,6 +536,10 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
       typeof body.pollHoldMs === 'number' && Number.isFinite(body.pollHoldMs) && body.pollHoldMs >= 0
         ? body.pollHoldMs
         : timers.pollHoldMs;
+    const batchBytes =
+      typeof body.batchBytes === 'number' && Number.isFinite(body.batchBytes) && body.batchBytes >= 0
+        ? body.batchBytes
+        : limits.queueBytes;
     const silenceLimitMs = pollHoldMs + timers.disconnectLimitMs;
 
     let stopped = false;
@@ -636,13 +643,26 @@ export function createNetworkingClient(options: NetworkingClientOptions): Networ
       }
     };
 
+    const nextBatchLength = (): number => {
+      let size = batchSize([]);
+      let count = 0;
+      for (const message of pending) {
+        size += batchSize([message]) - batchSize([]);
+        if (count > 0 && size > batchBytes) {
+          break;
+        }
+        count += 1;
+      }
+      return count;
+    };
+
     const flushSend = async (): Promise<void> => {
       while (!stopped && !closed) {
         if (unacked === undefined) {
           if (pending.length === 0) {
             return;
           }
-          unacked = { seq: nextSeq, messages: pending.splice(0) };
+          unacked = { seq: nextSeq, messages: pending.splice(0, nextBatchLength()) };
           nextSeq += 1;
         }
         const current = unacked;
