@@ -10,6 +10,7 @@ import {
   createAndConnect,
   createHostServer,
   harnessClose,
+  harnessJoin,
   harnessSend,
   harnessSendFilled,
   launchBrowser,
@@ -18,6 +19,7 @@ import {
   removeDir,
   waitForHarnessEvent,
   waitForHarnessEventCount,
+  waitForRoster,
 } from './testing/harness';
 
 const defaultMessageBytes = 64 * 1024;
@@ -130,6 +132,18 @@ describe('Client-server size and queue limits', () => {
     pages.push(page);
     return { port, origin, networking, page };
   }
+
+  it('still joins a Room when the app message limit is smaller than a roster', async () => {
+    const { origin, networking, page } = await startAttachedServer({
+      limits: { messageBytes: 16 },
+    });
+    const connectionId = await createAndConnect(page, origin, { limits: { messageBytes: 16 } });
+    expect(await harnessJoin(page, 'game-1')).toEqual({ ok: true });
+    await waitForRoster(page, 'game-1', [connectionId]);
+
+    await harnessClose(page);
+    await Effect.runPromise(networking.stop());
+  });
 
   it('fails a client send larger than 64 KiB with MessageTooLargeError', async () => {
     const { origin, networking, page } = await startAttachedServer();

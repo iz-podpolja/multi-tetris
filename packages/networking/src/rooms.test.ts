@@ -288,6 +288,45 @@ describe('Rooms and bytes over WebSocket', () => {
     expect(closedError).toBeInstanceOf(UnknownConnectionError);
   });
 
+  it('ignores a late roster after the client has already left the Room', async () => {
+    const { origin, networking, page } = await startAttachedServer();
+    let heldRoster: string | undefined;
+    let clientSocket: { send: (message: string) => void } | undefined;
+    await page.routeWebSocket(/.*/, (ws) => {
+      clientSocket = ws;
+      const server = ws.connectToServer();
+      server.onMessage((message) => {
+        if (typeof message === 'string' && message.includes('"type":"roster"')) {
+          heldRoster = message;
+          return;
+        }
+        ws.send(message);
+      });
+      ws.onMessage((message) => {
+        server.send(message);
+      });
+    });
+
+    const connectionId = await createAndConnect(page, origin);
+    const joining = harnessJoin(page, 'game-1');
+    await expect.poll(() => heldRoster !== undefined).toBe(true);
+    expect(await harnessLeave(page, 'game-1')).toEqual({ ok: true });
+    if (heldRoster !== undefined) {
+      clientSocket?.send(heldRoster);
+    }
+    await joining.catch(() => undefined);
+    await new Promise((resolve) => {
+      setTimeout(resolve, 100);
+    });
+    const rosterEvents = (await harnessEvents(page)).filter(
+      (event) => event._tag === 'RosterChanged' && event.roomId === 'game-1',
+    );
+    expect(rosterEvents.at(-1)?.connectionIds ?? []).not.toContain(connectionId);
+
+    await harnessClose(page);
+    await Effect.runPromise(networking.stop());
+  });
+
   it('removes a closed Connection from every Room and updates remaining rosters', async () => {
     const { origin, networking, page } = await startAttachedServer();
     const firstId = await createAndConnect(page, origin);

@@ -187,6 +187,51 @@ describe('Malformed frames', () => {
     await Effect.runPromise(networking.stop());
   }, 20_000);
 
+  it('refuses a polling body larger than the Connection queue limit', async () => {
+    const httpServer = createHostServer(harnessSource);
+    servers.push(httpServer);
+    const port = await listen(httpServer);
+    const origin = `http://127.0.0.1:${port}`;
+    const networking = createNetworkingServer({
+      httpServer,
+      authorizeJoin: () => true,
+      limits: { queueBytes: 1024, messageBytes: 512 },
+    });
+    await Effect.runPromise(networking.start());
+
+    const oversized = await fetch(`${origin}/networking/send`, {
+      method: 'POST',
+      headers: { origin, 'content-type': 'application/octet-stream' },
+      body: new Uint8Array(2048),
+    });
+    expect(oversized.status).toBe(413);
+
+    const health = await fetch(`${origin}/health`);
+    expect(health.status).toBe(200);
+    expect(await health.text()).toBe('ok');
+
+    await Effect.runPromise(networking.stop());
+  });
+
+  it('keeps the attached server usable after an aborted polling request', async () => {
+    const { origin, networking } = await startAttachedServer();
+    const controller = new AbortController();
+    const aborted = fetch(`${origin}/networking/send`, {
+      method: 'POST',
+      headers: { origin, 'content-type': 'application/octet-stream' },
+      body: new Uint8Array(32),
+      signal: controller.signal,
+    });
+    controller.abort();
+    await aborted.catch(() => undefined);
+
+    const health = await fetch(`${origin}/health`);
+    expect(health.status).toBe(200);
+    expect(await health.text()).toBe('ok');
+
+    await Effect.runPromise(networking.stop());
+  });
+
   it('keeps the attached server usable after raw malformed requests', async () => {
     const { port, origin, networking } = await startAttachedServer();
 

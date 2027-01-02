@@ -1,3 +1,10 @@
+function stripIpv6Brackets(hostname: string): string {
+  if (hostname.startsWith('[') && hostname.endsWith(']')) {
+    return hostname.slice(1, -1);
+  }
+  return hostname;
+}
+
 export function hostnameFromHostHeader(host: string): string {
   if (host.startsWith('[')) {
     const end = host.indexOf(']');
@@ -15,7 +22,7 @@ export function defaultCheckOrigin(origin: string | undefined, host: string | un
     return false;
   }
   try {
-    return new URL(origin).hostname === hostnameFromHostHeader(host);
+    return stripIpv6Brackets(new URL(origin).hostname) === hostnameFromHostHeader(host);
   } catch {
     return false;
   }
